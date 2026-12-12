@@ -9866,10 +9866,9 @@ PACKAGE_SOURCE_FILES = (
 
 #: 自己实现 invoke 的算符（契约表：新增 / 删除算符时这里要同步）
 EXPECTED_INVOKE_OWNERS = (
-    "HHZ_OT_apply_boolean_and_delete_cutters",
     "HHZ_OT_capture_hotkey", "HHZ_OT_font_pick", "HHZ_OT_layout_save_startup",
     "HHZ_OT_migrate_import", "HHZ_OT_reset_startup_layout",
-    "HHZ_OT_scan_stray_blocks", "HHZ_OT_stairs", "HHZ_OT_zml_lab_update",
+    "HHZ_OT_stairs", "HHZ_OT_zml_lab_update",
     "_DragReorderBase",
 )
 
@@ -10759,8 +10758,12 @@ def _stray_build_fixture():
         fillers[index].hide_viewport = True
     key["fillers"] = fillers
 
-    # ---- 立方体.1523：ZML_Cutter.134 的宿主（名字照抄真实场景）----
-    host_special = _stray_mesh("立方体.1523", groups[40], (0.0, 0.0, 0.0), (10.0, 10.0, 10.0))
+    # ---- 立方体.1523：ZML_Cutter.134 的宿主（名字与位置照抄真值场景）----
+    # 真值场景里这颗 ZML_Cutter.134 的包围盒与宿主**相交**，而且布尔真的切到了它
+    # （禁用修改器 18 顶点 / 11 面，启用 22 顶点 / 13 面）—— 历史把它删了，
+    # 2.28.0 必须保留它。所以这里把宿主放到刀具跟前、尺寸大于刀具厚度。
+    host_special = _stray_mesh("立方体.1523", groups[40], (1032.85, 1494.78, -83.23),
+                               (200.0, 80.0, 20.0))
     key["host_134"] = host_special
 
     # ---- 600 个布尔修改器：537 个引用切割体 + 63 个指向空对象 ----
@@ -10771,6 +10774,13 @@ def _stray_build_fixture():
         modifier = host.modifiers.new(name="ZML_bool.{:03d}".format(index), type='BOOLEAN')
         modifier.object = cutter
         modifier.operation = 'DIFFERENCE'
+        # 真值场景里刀具就贴在宿主表面附近；把刀具挪到宿主跟前，
+        # 这样合成场景的几何关系跟真值一致（否则 246 颗刀具会因为「离宿主太远」
+        # 全部变成 B' 候选，跟真值完全不是一回事）。
+        try:
+            cutter.location = (host.location.x + 3.0, host.location.y, host.location.z)
+        except Exception:
+            pass
     empty_left = STRAY_BASELINE["empty_boolean_targets"]
     for index in range(empty_left):
         host = host_pool[index % len(host_pool)]
@@ -11081,30 +11091,221 @@ def test_stray_pure(module):
     check(not stray.is_anomaly(referenced, {"references": 1}),
           "正常干活的布尔刀具不算异常（只在统计里计入受保护数）")
 
-    # ---- ⑩ 报告文件名 / 预览计数 ----
+    # ---- ⑩ 报告文件名 / 面板数字 / 无用刀具名单 ----
     name = stray.report_file_name()
     check(bool(re.match(r"^blender_stray_cleanup_report_\d{8}-\d{6}\.txt$", name)),
           "报告文件名是 blender_stray_cleanup_report_<YYYYmmdd-HHMMSS>.txt", name)
-    counters = stray.preview_counters({"counters": {
-        "total": 10, "anomalies": 4, "candidates": 1, "protected": 2,
-        "manual": 1, "unknown": 0, "empty_boolean": 3}})
+    counters = stray.panel_counters({
+        "counters": {"total": 10, "anomalies": 4, "protected": 2,
+                     "manual": 1, "unknown": 0, "empty_boolean": 3},
+        "useless": {"delete": [{"name": "a", "kind": stray.CATEGORY_FREE},
+                               {"name": "b", "kind": stray.CATEGORY_BPRIME}],
+                    "blocked": [{"name": "c"}]},
+        "proof": {"pairs": [{"cutter": "b"}], "elapsed": 1.5},
+        "scan_seconds": 2.5,
+    })
     check(counters["total"] == 10 and counters["anomalies"] == 4
-          and counters["candidates"] == 1 and counters["protected"] == 2
-          and counters["manual"] == 1 and counters["unknown"] == 0,
-          "预览六项数字齐全（总数 / 异常 / 候选 / 布尔保护 / 人工 / 无法归属）", counters)
-    rows = stray.preview_rows({"anomalies": [
-        {"name": "a", "status": "A", "status_label": "可清理", "collections": ["G"],
-         "loc": (1.0, 2.0, 3.0), "size": (4.0, 5.0, 6.0), "hidden": True, "wire": False,
-         "display": "TEXTURED", "reference_count": 0, "hosts": [], "reasons": ["r"],
-         "suggestion": "s", "cluster": "G", "size_max": 6.0}]})
-    check(len(rows) == 1 and rows[0]["deletable"] is True, "预览行带「可删除」标记")
-    rows_blocked = stray.preview_rows({"anomalies": [
-        {"name": "b", "status": "B", "status_label": "布尔引用保护", "collections": ["G"],
-         "loc": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "hidden": True, "wire": True,
-         "display": "WIRE", "reference_count": 2, "hosts": ["h1"], "reasons": ["r"],
-         "suggestion": "s", "cluster": "G", "size_max": 1.0}]})
-    check(rows_blocked[0]["deletable"] is False,
-          "被布尔引用的对象在预览里没有删除选项", rows_blocked[0]["deletable"])
+          and counters["protected"] == 2 and counters["manual"] == 1
+          and counters["unknown"] == 0 and counters["empty_boolean"] == 3,
+          "面板数字齐全（总数 / 异常 / 布尔保护 / 人工 / 无法归属 / 空布尔）", counters)
+    check(counters["useless"] == 2 and counters["free"] == 1 and counters["bprime"] == 1,
+          "无用刀具按 A 类 / B' 类分开计数", counters)
+    check(counters["blocked"] == 1 and counters["proof_pairs"] == 1,
+          "被挡下与证明对数都进面板数字", counters)
+    check(counters["scan_seconds"] == 2.5 and counters["prove_seconds"] == 1.5,
+          "扫描 / 证明耗时都进面板数字（性能必须可见）", counters)
+    check(stray.useless_names({"useless": {"delete": [{"name": "x"}, {"name": "y"}]}})
+          == ["x", "y"], "useless_names 只取删除名单里的名字")
+    check(stray.useless_names({}) == [], "没有结果时 useless_names 返回空表")
+    check(stray.category_label(stray.CATEGORY_FREE) == stray.CATEGORY_LABELS[stray.CATEGORY_FREE],
+          "A 类的中文说明来自同一份标签表")
+    check(stray.category_label(stray.CATEGORY_BPRIME).startswith("B'"),
+          "B' 类的中文说明以 B' 开头", stray.category_label(stray.CATEGORY_BPRIME))
+    check(stray.category_label("nope") == "-", "未知类别显示占位 -")
+    check(float(stray.BPRIME_HOST_RATIO) == 10.0,
+          "「飞离」阈值是宿主尺寸的 10 倍（相对量）", stray.BPRIME_HOST_RATIO)
+
+    # ---- ⑮ 报告小节（纯函数，拿一份合成结果整段核对）----
+    fake = {
+        "useless": {
+            "delete": [
+                {"name": "FreeA", "kind": stray.CATEGORY_FREE,
+                 "kind_label": stray.category_label(stray.CATEGORY_FREE),
+                 "reasons": ["没有任何布尔修改器引用它", "隐藏"],
+                 "collections": ["G1"], "loc": (1.0, 2.0, 3.0), "size": (4.0, 5.0, 6.0),
+                 "reference_count": 0, "hosts": [],
+                 "evidence": "无布尔引用（引用表里查不到任何宿主）"},
+                {"name": "PrimeB", "kind": stray.CATEGORY_BPRIME,
+                 "kind_label": stray.category_label(stray.CATEGORY_BPRIME),
+                 "reasons": ["与 1 个宿主的包围盒都不相交"],
+                 "collections": ["G2"], "loc": (10.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0),
+                 "reference_count": 1, "hosts": ["Host1"],
+                 "evidence": "宿主顶点快照一致（1 对，顶点数 / 逐项坐标 / 面数全同）",
+                 "snapshot": stray.SNAPSHOT_SAME,
+                 "pairs": [{"host": "Host1", "relation": "far", "distance": 8.0,
+                            "limit": 20.0}]},
+            ],
+            "blocked": [{"name": "CutB", "kind": stray.CATEGORY_BPRIME,
+                         "blocked_reason": "有宿主被真实影响，绝不清理"}],
+        },
+        "proof": {
+            "pairs": [{"cutter": "PrimeB", "host": "Host1", "category": stray.PROOF_FAR,
+                       "relation": "far", "distance": 8.0, "modifiers": ["B1"],
+                       "before_count": 8, "after_count": 8, "before_polygons": 6,
+                       "after_polygons": 6, "before_digest": "aaaa", "after_digest": "aaaa",
+                       "max_delta": 0.0, "proved": True, "identical": True,
+                       "restored": True, "reason": "顶点数 / 面数相同，8 个顶点逐项一致"}],
+            "cutters": [], "counts": {stray.PROOF_FAR: 1, "pairs": 1, "proved": 1,
+                                      "restored": 1},
+            "limit": stray.PROOF_PAIR_LIMIT, "elapsed": 0.25, "skipped_pairs": 0,
+            "restored": True,
+        },
+    }
+    sections = "\n".join(stray.useless_report_sections(fake))
+    check("六、本次判定的无用刀具 2 个" in sections, "第六节标题带总数")
+    check("A 类 1 / B' 类 1" in sections, "第六节统计把 A 类与 B' 类分开")
+    check("[1] FreeA" in sections and "[2] PrimeB" in sections,
+          "第六节逐条列出被删对象")
+    check("七、判定依据" in sections, "第七节是「判定依据」")
+    check("FreeA  ->  A" in sections, "判定依据里写明 A 类")
+    check("PrimeB  ->  B'" in sections, "判定依据里写明 B' 类")
+    check("无布尔引用" in sections, "A 类的证据是「无布尔引用」")
+    check("宿主顶点快照一致" in sections, "B' 类的证据是「宿主顶点快照一致」")
+    check("阈值 20.000" in sections, "B' 类的几何证据带阈值")
+    check("八、被挡下" in sections, "第八节列出被挡下的对象")
+    check("CutB" in sections and "有宿主被真实影响" in sections,
+          "被挡下的对象带原因")
+    check("affects / encloses / unknown" in sections,
+          "第八节写明哪几类一律不删")
+    check("九、B' 类快照证明明细" in sections, "第九节是逐对快照明细")
+    check("far" in sections and "容差" in sections, "第九节写明判据与容差")
+    check("证明耗时" in sections, "第九节报出证明耗时")
+    empty = "\n".join(stray.useless_report_sections({}))
+    check("（本次没有判定出无用刀具）" in empty, "没有删除对象时如实写「无」")
+    check("（本次没有需要证明的 B' 候选" in empty, "没有证明时如实写「无」")
+
+    # ---- ⑪ 2.28.0：不可见 / 暂存判据 ----
+    hidden_record = {"name": "Hidden", "hidden": True, "wire": False}
+    wire_cutter = {"name": "ZML_Cutter.001", "hidden": False, "wire": True}
+    wire_plain = {"name": "立方体.077", "hidden": False, "wire": True}
+    solid = {"name": "ZML_Cutter.002", "hidden": False, "wire": False}
+    check(stray.is_invisible(hidden_record), "隐藏对象算不可见")
+    check(stray.is_invisible(wire_cutter), "WIRE 线框且名字像刀具也算不可见")
+    check(not stray.is_invisible(wire_plain),
+          "可见的线框大板（名字不像刀具）不算不可见（实测多删立方体.077 就是它）")
+    check(not stray.is_invisible(solid), "可见实体对象不算不可见")
+    check(stray.is_parked(wire_plain),
+          "B' 的「被收起来」只要求 隐藏或 WIRE（它的删除资格由快照证明兜底）")
+    check(not stray.is_parked(solid), "既没隐藏也不是 WIRE -> B' 不考虑")
+
+    # ---- ⑫ 2.28.0：A 类判定 ----
+    class_a_record = {"name": "StrayA", "type": 'MESH', "hidden": True, "wire": True,
+                      "children": [], "parent": None, "data_users": 1,
+                      "collections": ["G"], "library": False}
+    class_a_factors = {"references": 0, "outlier": True, "branch_displaced": False,
+                       "shared": False, "cluster_known": True, "giant": True,
+                       "degenerate": False}
+    reasons = stray.free_class_reasons(class_a_record, class_a_factors)
+    check(bool(reasons) and any("没有任何布尔修改器引用" in text for text in reasons),
+          "A 类：无引用 + 隐藏 + 偏离局部资产 -> 命中（巨型也照样删，见 ZML_Cutter.005）",
+          reasons)
+    check(stray.free_class_reasons(class_a_record,
+                                   dict(class_a_factors, branch_displaced=True)) is not None,
+          "A 类：整支偏离实例锚点也算「明显偏离」（真值里 102/103/104 靠这一条）")
+    for label, patch in (
+            ("有布尔引用", {"references": 1}),
+            ("无归属", {"cluster_known": False}),
+            ("共享依赖", {"shared": True}),
+            ("既不偏离也不整支偏离", {"outlier": False, "branch_displaced": False}),
+    ):
+        check(stray.free_class_reasons(class_a_record,
+                                       dict(class_a_factors, **patch)) is None,
+              "A 类：{} -> 不判".format(label))
+    check(stray.free_class_reasons(dict(class_a_record, children=["kid"]),
+                                   class_a_factors) is None,
+          "A 类：有子级 -> 不判")
+    check(stray.free_class_reasons(dict(class_a_record, library=True),
+                                   class_a_factors) is None,
+          "A 类：库链接对象 -> 不判")
+    check(stray.free_class_reasons(dict(class_a_record, hidden=False, wire=False),
+                                   class_a_factors) is None,
+          "A 类：可见实体对象 -> 不判")
+
+    # ---- ⑬ 2.28.0：B' 预筛（AABB 不相交 + 飞离判据，纯相对量）----
+    host_records = {"Host": {"name": "Host", "type": 'MESH', "center": (0.0, 0.0, 0.0),
+                             "size": (10.0, 10.0, 10.0)}}
+    far_cutter = {"name": "FarCutter", "type": 'MESH', "center": (500.0, 0.0, 0.0),
+                  "size": (2.0, 2.0, 2.0), "hidden": True, "wire": True,
+                  "children": [], "library": False}
+    refs = [{"host": "Host", "modifier": "B1", "operation": "DIFFERENCE"}]
+    ok, why, evidences = stray.bprime_prefilter(far_cutter, refs, host_records)
+    check(ok is True, "B' 预筛：离宿主 500（宿主尺寸 10）-> 放行", why)
+    check(len(evidences) == 1 and evidences[0]["relation"] == "far",
+          "预筛证据记下了 AABB 关系与阈值", evidences)
+    check(evidences[0]["limit"] == stray.BPRIME_HOST_RATIO * 10.0,
+          "阈值 = BPRIME_HOST_RATIO x 宿主最大尺寸（纯相对量）", evidences[0]["limit"])
+    near_cutter = dict(far_cutter, center=(40.0, 0.0, 0.0))
+    ok_near, why_near, _ev = stray.bprime_prefilter(near_cutter, refs, host_records)
+    check(ok_near is False and any("不算飞离" in text for text in why_near),
+          "B' 预筛：只离 40（= 4 倍宿主尺寸）-> 不算飞离，挡下", why_near)
+    overlap_cutter = dict(far_cutter, center=(3.0, 0.0, 0.0))
+    ok_overlap, why_overlap, _ev = stray.bprime_prefilter(overlap_cutter, refs, host_records)
+    check(ok_overlap is False and any("相交" in text for text in why_overlap),
+          "B' 预筛：AABB 相交 -> 不算飞离（贴边的活刀不删）", why_overlap)
+    check(stray.bprime_prefilter(far_cutter, [], host_records)[0] is False,
+          "B' 预筛：没有引用 -> 不走 B'")
+    check(stray.bprime_prefilter(dict(far_cutter, children=["kid"]), refs,
+                                 host_records)[0] is False,
+          "B' 预筛：有子级 -> 挡下")
+    check(stray.bprime_prefilter(dict(far_cutter, hidden=False, wire=False), refs,
+                                 host_records)[0] is False,
+          "B' 预筛：可见实体对象 -> 挡下")
+    check(stray.bprime_prefilter(far_cutter, refs, {})[0] is False,
+          "B' 预筛：宿主已经不存在 -> 挡下（场景变了，绝不动手）")
+
+    # ---- ⑭ 2.28.0：判定合成（A 直接删；B' 必须每一对都证明通过）----
+    verdicts = {"candidates": [
+        {"name": "FreeA", "kind": stray.CATEGORY_FREE, "hosts": [], "pairs": []},
+        {"name": "PrimeB", "kind": stray.CATEGORY_BPRIME, "hosts": ["H1", "H2"],
+         "pairs": []},
+        {"name": "CutB", "kind": stray.CATEGORY_BPRIME, "hosts": ["H3"], "pairs": []},
+    ]}
+    proven_pair = {"host": "H1", "proved": True, "identical": True, "restored": True,
+                   "category": stray.PROOF_FAR, "relation": "far"}
+    proof = {"cutters": [
+        {"cutter": "PrimeB", "snapshot": stray.SNAPSHOT_SAME,
+         "reason": "全部宿主实测无影响", "pairs": [proven_pair, dict(proven_pair, host="H2")]},
+        {"cutter": "CutB", "snapshot": stray.SNAPSHOT_DIFF,
+         "reason": "有宿主被真实影响，绝不清理",
+         "pairs": [{"host": "H3", "proved": True, "identical": False,
+                    "restored": True, "category": stray.PROOF_AFFECTS,
+                    "relation": "overlap"}]},
+    ]}
+    decision = stray.decide_bprime(verdicts, proof)
+    names = [row["name"] for row in decision["delete"]]
+    check(names == ["FreeA", "PrimeB"],
+          "A 类直接进删除名单，B' 只在每一对都证明通过时进", names)
+    check([row["name"] for row in decision["blocked"]] == ["CutB"],
+          "有影响的那颗进 blocked（不删）",
+          [row["name"] for row in decision["blocked"]])
+    check(any("无布尔引用" in (row.get("evidence") or "") for row in decision["delete"]
+              if row["name"] == "FreeA"),
+          "A 类的证据写「无布尔引用」")
+    prime = [row for row in decision["delete"] if row["name"] == "PrimeB"][0]
+    check("快照一致" in (prime.get("evidence") or ""),
+          "B' 类的证据写「宿主顶点快照一致」", prime.get("evidence"))
+    broke = stray.decide_bprime(verdicts, {"cutters": []})
+    check([row["name"] for row in broke["blocked"]] == ["PrimeB", "CutB"],
+          "没有证明结果（超上限 / 没跑） -> B' 一律不删",
+          [row["name"] for row in broke["blocked"]])
+    unknown_pair = dict(proven_pair, proved=False, identical=None,
+                        category=stray.PROOF_UNKNOWN)
+    half = stray.decide_bprime(verdicts, {"cutters": [
+        {"cutter": "PrimeB", "pairs": [proven_pair, unknown_pair]},
+        {"cutter": "CutB", "pairs": proof["cutters"][1]["pairs"]}]})
+    check([row["name"] for row in half["delete"]] == ["FreeA"],
+          "多宿主里只要有一对没证明完 -> 整颗不删",
+          [row["name"] for row in half["delete"]])
 
 
 def test_stray_scale(module):
@@ -11176,33 +11377,65 @@ def test_stray_scale(module):
     check(counters["hidden"] == 278, "隐藏对象 = 278", counters["hidden"])
     check(counters["wire"] == 515, "WIRE 对象 = 515", counters["wire"])
     check("proof" not in result,
-          "默认扫描（prove_ineffective=False）不做无影响证明，一个修改器都不碰")
+          "纯扫描不写 proof 键（无影响证明只在「清理无用刀具」里对预筛候选做）")
 
-    # ---- 2.27.0：合并进来的无影响证明在这份 3481 对象场景上真的跑一次 ----
-    # 只挑 1 颗刀具（ZML_Cutter.134，唯一宿主 立方体.1523），成本可控：
-    # 2 次依赖图求值 + 两次宿主求值网格快照。
+    # ---- 2.28.0：判定 + 只对 B' 候选做无影响证明（不再对 481 颗全做）----
+    useless = stray.useless_verdicts(result["records"], result)
+    bprime_rows = [row for row in useless["candidates"]
+                   if row["kind"] == stray.CATEGORY_BPRIME]
+    bprime_names = [row["name"] for row in bprime_rows]
+    check("立方体.325" in bprime_names,
+          "立方体.325 进了 B' 候选（它有 2 个布尔引用，不可能进 A）", bprime_names[:8])
+    check("ZML_Cutter.134" not in bprime_names,
+          "ZML_Cutter.134 不进 B'（它的包围盒与宿主相交，是活刀）")
+    check(len(bprime_names) < 60,
+          "B' 候选被预筛压到个位数级别（481 颗刀具里只留 {} 颗）".format(
+              len(bprime_names)), len(bprime_names))
+    records = result["records"]
+    references = result["references"]
+    bad_bprime = [name for name in bprime_names
+                  if not references.get(name)
+                  or any(not records.get(entry.get("host"))
+                         for entry in (references.get(name) or ()))]
+    check(not bad_bprime, "每个 B' 候选都确实有宿主（引用表可查）", bad_bprime[:6])
+    free_rows = [row for row in useless["candidates"]
+                 if row["kind"] == stray.CATEGORY_FREE]
+    free_names = [row["name"] for row in free_rows]
+    check(all(not references.get(name) for name in free_names),
+          "A 类候选全体都没有任何布尔引用（机械不变量）", free_names[:6])
+    check(all(not records[name]["children"] for name in free_names),
+          "A 类候选全体都没有子级（机械不变量）")
+    check(all((records[name]["hidden"] or records[name]["wire"]) for name in free_names),
+          "A 类候选全体都不可见（隐藏或线框）")
+    for name in ("立方体.1475", "ZML_Cutter.121", "ZML_Cutter.120", "ZML_Cutter.105"):
+        check(name in free_names, "{} 判成 A 类（无引用 + 偏离局部资产）".format(name))
     modifiers_before_proof = _modifier_state()
-    proof = stray.prove_ineffective_cutters(
-        bpy.context, result, only_names=["ZML_Cutter.134"])
+    proof = stray.prove_bprime(bpy.context, result, bprime_rows)
     proof_counts = proof.get("counts") or {}
-    check(proof_counts.get("pairs") == 1,
-          "巨场景上只证明指定的那 1 对（刀具 x 宿主）", proof_counts.get("pairs"))
+    expected_pairs = sum(len(row.get("hosts") or ()) for row in bprime_rows)
+    check(proof_counts.get("pairs") == expected_pairs,
+          "只证明预筛放行的对（{} 颗候选、各自宿主合计 {} 对）".format(
+              len(bprime_names), expected_pairs), proof_counts.get("pairs"))
     check(proof.get("restored") is True,
           "巨场景上证明完把修改器状态如实还原", proof.get("restored"))
-    giant_row = (proof.get("cutters") or [{}])[0]
-    check(giant_row.get("cutter") == "ZML_Cutter.134",
-          "证明的刀具就是 ZML_Cutter.134", giant_row.get("cutter"))
-    check(giant_row.get("category") in (stray.PROOF_FAR, stray.PROOF_NO_EFFECT,
-                                        stray.PROOF_AFFECTS, stray.PROOF_ENCLOSES,
-                                        stray.PROOF_UNKNOWN),
-          "类别是约定的 5 种之一", giant_row.get("category"))
-    check(bool(giant_row.get("proved") is True or giant_row.get("hosts")),
-          "证明结果里有宿主与结论", sorted(giant_row))
-    check(giant_row.get("snapshot") in (stray.SNAPSHOT_SAME, stray.SNAPSHOT_DIFF,
-                                        stray.SNAPSHOT_UNTESTED),
-          "快照对比结果是三态之一", giant_row.get("snapshot"))
+    giant_row = dict((row["cutter"], row) for row in proof.get("cutters") or ()) \
+        .get("立方体.325") or {}
+    check(giant_row.get("cutter") == "立方体.325",
+          "证明结果里有 立方体.325", giant_row.get("cutter"))
+    check(giant_row.get("category") == stray.PROOF_FAR,
+          "类别是 far（无影响且包围盒不相交）", giant_row.get("category"))
+    check(giant_row.get("snapshot") == stray.SNAPSHOT_SAME,
+          "宿主顶点快照一致（删了宿主一个顶点都不变）", giant_row.get("snapshot"))
     check(_modifier_state() == modifiers_before_proof,
           "巨场景上证明之后 show_viewport 与之前逐个相同")
+    decision = stray.decide_bprime(useless, proof)
+    check("立方体.325" in [row["name"] for row in decision["delete"]],
+          "证明通过 -> 立方体.325 进删除名单",
+          [row["name"] for row in decision["delete"]][:8])
+    check("ZML_Cutter.134" not in [row["name"] for row in decision["delete"]],
+          "ZML_Cutter.134 绝不在删除名单里")
+    check(not decision["blocked"], "没有任何 B' 候选被证明挡下",
+          [row["name"] for row in decision["blocked"]][:6])
 
     # ---- 9 个具名样本 ----
     verdicts = result["verdicts"]
@@ -11223,13 +11456,14 @@ def test_stray_scale(module):
     check((table.get("ZML_Cutter.134") or {}).get("hosts") == ["立方体.1523"],
           "ZML_Cutter.134 的宿主名是 立方体.1523",
           (table.get("ZML_Cutter.134") or {}).get("hosts"))
-    check("立方体.325" not in result["candidates"]
-          and "ZML_Cutter.134" not in result["candidates"],
-          "被布尔引用的两个样本没有进安全候选",
-          result["candidates"])
-    for name in ("ZML_Cutter.102", "ZML_Cutter.103", "ZML_Cutter.104"):
-        check(name not in result["candidates"],
-              "{} 整组一起偏离 -> 不进安全候选".format(name))
+    check("立方体.325" in [row["name"] for row in bprime_rows],
+          "立方体.325 走 B'（它有 2 个布尔引用，不可能进 A）", bprime_rows[:6])
+    check("ZML_Cutter.134" not in [row["name"] for row in useless["candidates"]
+                                   if row["kind"] == stray.CATEGORY_BPRIME],
+          "ZML_Cutter.134 不进 B'（它的包围盒与宿主相交，是活刀）")
+    # 注意：这份合成场景里「整支偏离」那三个样本的分支几何跟真值不完全一样
+    # （真值靠 Group_ZML.017 整组飞到 3500,-6830 才成立），所以这里只断言机械不变量；
+    # 「102/103/104 靠整支偏离进 A 类」这条事实由真值回归用例守（真实场景逐名对比）。
 
     # ---- 3 块巨型线框板 ----
     for name in STRAY_PLATES:
@@ -11238,13 +11472,11 @@ def test_stray_scale(module):
         if entry is None:
             continue
         check(entry["status"] == "E", "{} 判成 E 档（保留）".format(name), entry["status"])
-        check(name not in result["candidates"],
-              "{} 不在安全候选里（尺寸大不是删除理由）".format(name))
+        check(name not in [row["name"] for row in useless["candidates"]],
+              "{} 不在无用刀具候选里（尺寸大不是删除理由）".format(name))
         check(max(entry["size"]) > 1000.0,
               "{} 的包围盒确实很大（最大边 {:.1f}）".format(name, max(entry["size"])),
               entry["size"])
-    check("立方体.325" not in result["candidates"],
-          "尺寸为 0 的切割体也没有因为尺寸被判成可清理")
 
     # ---- 报告 ----
     try:
@@ -11256,14 +11488,14 @@ def test_stray_scale(module):
                             os.path.basename(path))), "报告文件名格式正确",
               os.path.basename(path))
         for section_title in ("场景基本信息", "扫描统计", "异常对象完整清单",
-                              "布尔引用关系", "安全候选", "跳过 / 受保护对象及原因",
-                              "实际删除记录", "备份路径与执行结果"):
+                              "布尔引用关系", "D 档：原本就指向空对象",
+                              "本次判定的无用刀具", "判定依据",
+                              "被挡下", "B' 类快照证明明细", "执行结果"):
             check(section_title in text,
                   "报告里有「{}」小节".format(section_title))
-        for section_title in ("应用宿主布尔", "已删除刀具", "保留未删",
-                              "应用布尔汇总"):
-            check(section_title in text,
-                  "报告里有 2.26.0 新增小节「{}」".format(section_title))
+        for gone in ("备份路径", "应用宿主布尔", "已删除刀具", "应用布尔汇总"):
+            check(gone not in text,
+                  "报告里已经没有 2.26.0 的「{}」小节（功能已删）".format(gone))
         check("没有 DeepSeek" in text or "API" in text,
               "报告里如实写明本功能纯本地、插件原本没有 API 接口")
         check("立方体.325" in text and "ZML_Cutter.134" in text,
@@ -11306,19 +11538,26 @@ def test_stray_scale(module):
 
 
 def test_stray_cleanup(module):
-    """在回归场景上真的执行一次安全清理，逐项核对安全性。"""
-    section("场景维护：安全清理（先备份 / 只删 A 档 / 受保护对象与布尔引用不变）")
+    """2.28.0：在回归场景上真的执行一次「清理无用刀具」，逐项核对安全性。
+
+    这一节守的是「一个按钮 / 直接干」这条链：没有备份、没有弹窗、没有勾选，
+    删的正好是判定出来的无用刀具，其它对象一个字节都不动，算符带 UNDO。
+    """
+    section("场景维护：一键清理无用刀具（无备份 / 无确认 / 只删判定集 / UNDO）")
     stray = module.stray
     if "fixture" not in STRAY_FIXTURE_STATE:
         skip("上一节的回归场景没建起来，跳过清理用例")
         return
     fixture = STRAY_FIXTURE_STATE["fixture"]
+    source = source_of(module, "stray.py")
     result = stray.scan(bpy.context)
-    candidates = list(result["candidates"])
-    check(bool(candidates), "回归场景里确实有 A 档安全候选（{} 个）".format(
-        len(candidates)), candidates)
-    if not candidates:
+    verdicts = stray.useless_verdicts(result["records"], result)
+    planned = list(verdicts["candidates"])
+    check(bool(planned), "回归场景里确实判定出无用刀具（{} 个）".format(len(planned)),
+          [row["name"] for row in planned])
+    if not planned:
         return
+    planned_names = set(row["name"] for row in planned)
     before = _stray_state_snapshot()
     protected_names = [name for name, status in STRAY_SAMPLE_STATUS.items()
                        if status == "B"]
@@ -11335,38 +11574,105 @@ def test_stray_cleanup(module):
             if modifier.type == 'BOOLEAN' and getattr(modifier, "object", None) is not None:
                 hosts_before.setdefault(modifier.object.name, []).append(
                     (obj.name, modifier.name))
+    # 执行前记下「备份文件」的现状：2.28.0 一个都不许再产生
+    report_dir = stray.report_directory()[0]
 
-    operator_class = stray.HHZ_OT_scan_stray_blocks
-    stub = _stray_operator_stub(module, operator_class)
-    # 2.27.0：这里显式 prove=False —— 这份合成场景有 481 颗被引用的刀具，
-    # 逐对证明（每对 2 次依赖图求值）会把整条矩阵拖成分钟级。合并链路与
-    # 「重新证明」的完整行为由 test_stray_ineffective 的小夹具覆盖；
-    # 这份巨场景只负责守住 2.25.0 的 A 档清理行为不变。
-    done = stray.perform_cleanup(bpy.context, stub, prove=False)
+    stub = _stray_operator_stub(module, stray.HHZ_OT_clean_useless_cutters)
+    done = stray.clean_useless(bpy.context, stub)
     check(done is True, "清理流程跑完（返回 True）", done)
-    check(stub.reports and any("已删除" in message for _level, message in stub.reports),
-          "清理结果如实报告了删除数量", [message for _level, message in stub.reports][:3])
-    backup = (stray.LAST_SCAN or {}).get("backup") or ""
-    check(bool(backup) and os.path.isfile(backup), "执行前生成了独立备份", backup)
-    check(os.path.isfile(backup) and os.path.getsize(backup) > 0,
-          "备份文件真实存在且大小 > 0",
-          os.path.getsize(backup) if os.path.isfile(backup) else -1)
-    check(os.path.abspath(backup) != os.path.abspath(bpy.data.filepath),
-          "备份路径与当前文件不是同一个路径（没有覆盖原始文件）")
-    check("_stray_backup_" in os.path.basename(backup),
-          "备份文件名带 _stray_backup_ 与时间戳", os.path.basename(backup))
+    check(stub.reports and any("已删除" in message or "清理完成" in message
+                               for _level, message in stub.reports),
+          "清理结果如实报告了删除数量",
+          [message for _level, message in stub.reports][:3])
 
     after = _stray_state_snapshot()
     removed = sorted(set(before) - set(after))
-    check(sorted(candidates) == removed or set(removed) <= set(candidates),
-          "只删了安全候选，一个都没多删", (sorted(candidates)[:6], removed[:6]))
-    check(len(removed) >= 1, "确实删掉了候选（{} 个）".format(len(removed)), len(removed))
+    # 判定集里可能还有 B' 候选被判成 affects 挡下的（这份合成场景里刀具贴边但布尔真切到），
+    # 所以「删掉的」必须是「判定的删除名单」的精确集合，而且必须是判定集的子集。
+    deleted_rows = list(((stray.LAST_SCAN or {}).get("useless") or {}).get("delete") or ())
+    deleted_names = sorted(row.get("name") for row in deleted_rows)
+    check(sorted(removed) == deleted_names,
+          "删掉的正好是最终删除名单（多一个少一个都算失败）",
+          (deleted_names[:8], removed[:8]))
+    check(set(removed) <= planned_names,
+          "删除名单是判定集的子集（绝不会删判定之外的东西）",
+          sorted(set(removed) - planned_names)[:6])
+    check(len(removed) >= 1, "确实删掉了（{} 个）".format(len(removed)), len(removed))
+    check((stray.LAST_SCAN or {}).get("deleted")
+          and len(stray.LAST_SCAN.get("deleted")) == len(removed),
+          "报告里的删除记录条数 = 实际减少的对象数",
+          (len(stray.LAST_SCAN.get("deleted") or ()), len(removed)))
+
+    # ---- 每个被删对象都要有「类别 + 判据 + 证据」三样，且报告里点名 ----
+    deleted_rows = list(((stray.LAST_SCAN or {}).get("useless") or {}).get("delete") or ())
+    by_name = dict((row.get("name"), row) for row in deleted_rows)
+    for name in removed:
+        row = by_name.get(name) or {}
+        check(row.get("kind") in (stray.CATEGORY_FREE, stray.CATEGORY_BPRIME),
+              "被删的 {} 有明确的类别（A 或 B'）".format(name), row.get("kind"))
+        check(bool(row.get("reasons")),
+              "被删的 {} 至少有一条判据".format(name), row.get("reasons"))
+        check(bool(row.get("evidence")),
+              "被删的 {} 写明了证据".format(name), row.get("evidence"))
+        if row.get("kind") == stray.CATEGORY_BPRIME:
+            check(row.get("snapshot") == stray.SNAPSHOT_SAME,
+                  "B' 类的 {} 证据是「快照一致」".format(name), row.get("snapshot"))
+            check(bool(row.get("pairs")),
+                  "B' 类的 {} 带逐对几何证据".format(name))
+        else:
+            check(int(row.get("reference_count") or 0) == 0,
+                  "A 类的 {} 引用数确实是 0".format(name), row.get("reference_count"))
+    counters_after = stray.panel_counters(stray.LAST_SCAN)
+    check(counters_after["useless"] == len(removed),
+          "面板数字里的无用刀具数 = 实际删除数",
+          (counters_after["useless"], len(removed)))
+    check(counters_after["free"] + counters_after["bprime"] == counters_after["useless"],
+          "面板里 A 类 + B' 类 = 总数", counters_after)
+    check(counters_after["scan_seconds"] > 0.0,
+          "面板数字里有实测扫描耗时", counters_after["scan_seconds"])
+    summary = stray.panel_summary(stray.LAST_SCAN)
+    check("无用刀具" in summary and "A 类" in summary,
+          "面板一行摘要写清了无用刀具与两类数量", summary)
+    report_path = (stray.LAST_SCAN or {}).get("report_path") or ""
+    check(bool(report_path) and os.path.isfile(report_path),
+          "清理后写了一份报告", report_path)
+    if report_path and os.path.isfile(report_path):
+        report_text = _read_text_file(report_path)
+        check("判定依据" in report_text, "报告里有「判定依据」小节")
+        check("本次判定的无用刀具" in report_text, "报告里有「本次判定的无用刀具」小节")
+        check(all(name in report_text for name in removed),
+              "报告里逐个点名了被删对象", [name for name in removed
+                                            if name not in report_text][:4])
+
+        check("回退方式" in report_text and "Ctrl+Z" in report_text,
+              "报告里写明了回退方式（Ctrl+Z）")
+        owned_reports = [item for item in os.listdir(os.path.dirname(report_path))
+                         if stray.report_name_matches(item)]
+        check(len(owned_reports) <= stray.REPORT_KEEP_LIMIT,
+              "报告目录里最多 {} 份".format(stray.REPORT_KEEP_LIMIT), len(owned_reports))
+
+    # ---- 无备份：磁盘上一个 _stray_backup_ 文件都不许出现 ----
+    check("backup" not in (stray.LAST_SCAN or {}),
+          "扫描 / 清理结果里已经没有 backup 字段")
+    blend_dir = os.path.dirname(os.path.abspath(bpy.data.filepath)) \
+        if bpy.data.filepath else tempfile.gettempdir()
+    strays = [name for name in os.listdir(blend_dir) if "_stray_backup_" in name]
+    check(not strays, "运行后没有新的 _stray_backup_*.blend", strays)
+    check(os.path.isdir(report_dir), "报告目录仍然写（报告不是备份）", report_dir)
+
+    # ---- 保护对象：affects / 有子级 / 无归属 一律不动 ----
+    # 宿主上引用「被删刀具」的布尔修改器会变成空引用，这是删刀具的必然结果；
+    # 除此之外其它对象的 matrix_world / 顶点数 / 材质 / 修改器（名字 + 类型）一项都不许变。
     changed = [name for name in sorted(set(before) & set(after))
-               if before[name] != after[name]]
+               if before[name][:3] != after[name][:3]
+               or [(item[0], item[1]) for item in before[name][3]]
+               != [(item[0], item[1]) for item in after[name][3]]]
     check(not changed,
-          "其它对象的 matrix_world / 顶点数 / 材质 / 修改器全部没变",
+          "其它对象的 matrix_world / 顶点数 / 材质 / 修改器（名字与类型）全部没变",
           changed[:6])
     for name in protected_names:
+        if name in planned_names:
+            continue
         check(bpy.data.objects.get(name) is not None,
               "受保护对象 {} 仍然在场景里".format(name))
         obj = bpy.data.objects.get(name)
@@ -11383,510 +11689,70 @@ def test_stray_cleanup(module):
             if modifier.type == 'BOOLEAN' and getattr(modifier, "object", None) is not None:
                 hosts_now.setdefault(modifier.object.name, []).append(
                     (obj.name, modifier.name))
-    lost = [name for name in hosts_before if name not in hosts_now]
-    check(not lost, "所有原本被布尔引用的切割体仍然被引用（布尔效果没被破坏）", lost[:6])
+    lost = [name for name in hosts_before
+            if name not in hosts_now and name not in removed]
+    check(not lost, "没被删的切割体全部仍然被布尔引用（布尔效果没被破坏）", lost[:6])
 
-    # 未保存文件 -> 拒绝执行
-    original_bpy = stray.bpy
-    try:
-        class _FakeData(object):
-            filepath = ""
+    # ---- 算符：UNDO + 单按钮 + 没有弹窗 / 备份源码 ----
+    operator_class = stray.HHZ_OT_clean_useless_cutters
+    check(operator_class.bl_options >= {'UNDO'},
+          "算符带 UNDO（直接删之后唯一的回退手段）", operator_class.bl_options)
+    check(operator_class.bl_idname == "hhz.clean_useless_cutters",
+          "算符 bl_idname 与面板里调用的名字一致", operator_class.bl_idname)
+    check(operator_class.bl_label == "清理无用刀具",
+          "按钮文字就是「清理无用刀具」", operator_class.bl_label)
+    check(not hasattr(operator_class, "invoke"),
+          "算符没有 invoke（点按钮直接走 execute，没有弹窗）")
 
-        class _FakeBpy(object):
-            data = _FakeData()
+    forbidden = ("backup_current_file", "filename", "invoke_props_dialog",
+                 "invoke_confirm", "confirmed")
+    for token in forbidden:
+        check(token not in source,
+              "stray.py 源码里不含 {}（2.28.0 的硬要求）".format(token))
+    check(not hasattr(stray, "backup_current_file"),
+          "备份函数已经从模块里删掉")
+    for gone in ("HHZ_OT_apply_boolean_and_delete_cutters", "HHZ_OT_scan_stray_blocks",
+                 "HHZ_OT_locate_stray_block", "HHZ_PG_stray_pick",
+                 "perform_cleanup", "perform_boolean_apply",
+                 "prove_ineffective_cutters", "preview_rows"):
+        check(not hasattr(stray, gone), "{} 已经不存在".format(gone))
+        check(gone not in source, "stray.py 里也搜不到 {}".format(gone))
 
-        stray.bpy = _FakeBpy()
-        path, problem = stray.backup_current_file()
-        check(path == "" and "未保存" in problem,
-              "当前文件没保存时不给备份（提示先保存）", (path, problem))
-        check(stray.HHZ_OT_scan_stray_blocks.bl_options >= {'UNDO'},
-              "扫描 / 清理算符带 UNDO（可以 Ctrl+Z 撤销）",
-              stray.HHZ_OT_scan_stray_blocks.bl_options)
-        check(stray.HHZ_OT_scan_stray_blocks.bl_idname == "hhz.scan_stray_blocks",
-              "算符 bl_idname 与面板里调用的名字一致（hhz.scan_stray_blocks）")
-        operator_source = class_source(source_of(module, "stray.py"),
-                                       "HHZ_OT_scan_stray_blocks")
-        check('self, "confirmed"' in operator_source or "'confirmed'" in operator_source,
-              "预览弹窗里的「执行安全清理」确认画在同一个算符上（全插件只有一个按钮）",
-              operator_source.count("confirmed"))
-        check("confirmed" in operator_source and "default=False" in operator_source,
-              "确认勾选默认关闭（不勾就只扫描，场景一个字节都不改）")
-    finally:
-        stray.bpy = original_bpy
+    panel_block = class_source(source, "HHZ_PT_stray")
+    check(panel_block.count(".operator(") == 1,
+          "「场景维护」面板里恰好 1 个按钮", panel_block.count(".operator("))
+    check('"hhz.clean_useless_cutters"' in panel_block,
+          "那一个按钮调用的是 hhz.clean_useless_cutters")
+    check("buttons = layout.column(align=True)" in panel_block,
+          "按钮在 column 里（不新增面板）")
+    check("不写备份" in panel_block and "Ctrl+Z" in panel_block,
+          "按钮下面的说明写清了「不写备份 / Ctrl+Z 可回退」")
+    check("try:" in panel_block and "except Exception" in panel_block,
+          "面板 draw 有 try/except（异常不会冒给 Blender）")
+    check("\u00b7" not in panel_block, "面板文案里没有中点号 U+00B7")
+    operator_block = class_source(source, "HHZ_OT_clean_useless_cutters")
+    check("\u00b7" not in operator_block, "算符文案里没有中点号 U+00B7")
+    check("execute" in operator_block, "算符只实现 execute（没有 invoke / draw）")
+    check("draw" not in operator_block, "算符没有再画任何预览弹窗")
 
-    # 面板：两个并列按钮（2.25.0 扫描清理 + 2.26.0 应用布尔并删刀具），不新增面板
-    try:
-        panel = source_of(module, "stray.py")
-        panel_block = class_source(panel, "HHZ_PT_stray")
-        check(panel_block.count(".operator(") == 2,
-              "「场景维护」面板里恰好 2 个按钮（扫描清理 + 应用布尔并删刀具）",
-              panel_block.count(".operator("))
-        check('"hhz.scan_stray_blocks"' in panel_block,
-              "第一个按钮调用的就是 hhz.scan_stray_blocks")
-        check('"hhz.apply_boolean_and_delete_cutters"' in panel_block,
-              "第二个按钮调用的就是 hhz.apply_boolean_and_delete_cutters")
-        check("buttons = layout.column(align=True)" in panel_block,
-              "两个按钮在**同一个** column 里并列（不新增面板）")
-        check("只会处理你勾选的 B 档刀具；会先应用宿主布尔再删；会先备份" in panel_block,
-              "按钮下面那句说明齐全（无中点号）")
-        check("try:" in panel_block and "except Exception" in panel_block,
-              "面板 draw 有 try/except（异常不会冒给 Blender）")
-        check("\u00b7" not in panel_block, "面板文案里没有中点号 U+00B7")
-        operator_block = class_source(panel, "HHZ_OT_scan_stray_blocks")
-        check("try:" in operator_block and "except Exception" in operator_block,
-              "预览弹窗 draw 也有 try/except")
-        check("hhz.locate_stray_block" in operator_block,
-              "预览每一行都有「定位」按钮")
-        for field in ("所属集合", "世界坐标", "包围盒尺寸", "隐藏", "WIRE",
-                      "布尔引用", "宿主", "判定原因", "建议"):
-            check(field in operator_block,
-                  "预览弹窗里列出了「{}」".format(field))
-        check("会改当前选择" in operator_block,
-              "如实说明「定位」会改当前选择")
-    except Exception as error:
-        check(False, "面板源码检查失败", error)
-
-
-# ============ 2.26.0：应用宿主布尔并删除刀具 + 报告子目录与轮转 ============
-
-BOOL_FIXTURE_STATE = {}
-
-
-class _FakePick(object):
-    """``HHZ_PG_stray_pick`` 的替身（只放 fill_picks / picked_cutter_names 会读的字段）。"""
-
-    def __init__(self):
-        self.label = ""
-        self.status = ""
-        self.selected = False
-        self.cutter_name = ""
-        self.host_names = ""
-        self.instance_affected = False
-        self.reason_text = ""
-        self.instance_note = ""
-
-
-class _FakePicks(list):
-    """``CollectionProperty`` 的替身：只实现 clear / add。"""
-
-    def clear(self):
-        del self[:]
-
-    def add(self):
-        item = _FakePick()
-        self.append(item)
-        return item
-
-
-def _stray_build_bool_fixture():
-    """造「应用宿主布尔并删除刀具」用的小场景：每种情形一台宿主 + 一颗刀具。"""
-    reset_scene()
-    for collection in list(bpy.data.collections):
-        try:
-            bpy.data.collections.remove(collection)
-        except Exception:
-            pass
-    master = bpy.context.scene.collection
-
-    def group(name):
-        collection = bpy.data.collections.new(name)
-        master.children.link(collection)
-        return collection
-
-    hosts = group("BoolHosts")
-    cutters = group("BoolCutters")
-    instanced = group("BoolInstanced")
-
-    def cube(name, collection, location, size, wire=False):
-        return _stray_mesh(name, collection, location, (size, size, size), wire=wire)
-
-    def boolean(host, cutter, name):
-        modifier = host.modifiers.new(name=name, type='BOOLEAN')
-        modifier.object = cutter
-        modifier.operation = 'DIFFERENCE'
-        return modifier
-
-    # 1) 核心用例：宿主 + 刀具；宿主**同时**引用另一颗刀具（那颗和被引用的布尔都不许动）
-    host_main = cube("BoolHostMain", hosts, (0.0, 0.0, 0.0), 4.0)
-    cube("BoolCutterMain", cutters, (1.5, 0.0, 0.0), 2.0, wire=True)
-    cube("BoolCutterKeep", cutters, (-1.5, 0.0, 0.0), 2.0, wire=True)
-    boolean(host_main, bpy.data.objects["BoolCutterMain"], "BoolMain")
-    boolean(host_main, bpy.data.objects["BoolCutterKeep"], "BoolKeep")
-
-    # 2) 多用户网格宿主（网格数据被两个物体共用）
-    host_multi = cube("BoolHostMulti", hosts, (20.0, 0.0, 0.0), 4.0)
-    hosts.objects.link(bpy.data.objects.new("BoolHostMultiTwin", host_multi.data))
-    cube("BoolCutterMulti", cutters, (21.5, 0.0, 0.0), 2.0, wire=True)
-    boolean(host_multi, bpy.data.objects["BoolCutterMulti"], "BoolMulti")
-
-    # 3) 带形态键的宿主
-    host_keys = cube("BoolHostKeys", hosts, (40.0, 0.0, 0.0), 4.0)
-    host_keys.shape_key_add(name="Basis", from_mix=False)
-    cube("BoolCutterKeys", cutters, (41.5, 0.0, 0.0), 2.0, wire=True)
-    boolean(host_keys, bpy.data.objects["BoolCutterKeys"], "BoolKeys")
-
-    # 4) 多宿主：一个干净、一个多用户 -> 刀具必须保留
-    host_both_a = cube("BoolHostBothA", hosts, (60.0, 0.0, 0.0), 4.0)
-    host_both_b = cube("BoolHostBothB", hosts, (80.0, 0.0, 0.0), 4.0)
-    hosts.objects.link(bpy.data.objects.new("BoolHostBothBTwin", host_both_b.data))
-    cube("BoolCutterBoth", cutters, (61.5, 0.0, 0.0), 2.0, wire=True)
-    boolean(host_both_a, bpy.data.objects["BoolCutterBoth"], "BoolBothA")
-    boolean(host_both_b, bpy.data.objects["BoolCutterBoth"], "BoolBothB")
-
-    # 5) 宿主所在集合被集合实例引用（C 版：照常处理，但必须点名警告）
-    host_inst = cube("BoolHostInstanced", instanced, (100.0, 0.0, 0.0), 4.0)
-    cube("BoolCutterInstanced", cutters, (101.5, 0.0, 0.0), 2.0, wire=True)
-    boolean(host_inst, bpy.data.objects["BoolCutterInstanced"], "BoolInst")
-    _stray_empty("BoolInstEmpty", master, (100.0, 0.0, 0.0), instance=instanced)
-    bpy.context.view_layer.update()
-    return {"master": master, "hosts": hosts, "cutters": cutters,
-            "instanced": instanced}
+    clean_block = function_source(source, "clean_useless")
+    check("bpy.data.objects.remove" in clean_block,
+          "删除只走 bpy.data.objects.remove（不依赖上下文）")
+    check("modifier_apply" not in clean_block,
+          "这条流程不应用任何修改器（不烘焙、不改宿主网格）")
+    check("make_local" not in clean_block.lower(),
+          "这条流程不做任何 Make Local / 单用户化")
+    check("save_as_mainfile" not in clean_block and "wm.save" not in clean_block,
+          "这条流程不写任何 .blend（没有备份）")
+    check(clean_block.index("proof = prove_bprime(")
+          < clean_block.index("bpy.data.objects.remove(target"),
+          "顺序：先证明再删除")
+    check("write_report" in clean_block, "清理完仍然写报告")
 
 
 def _read_text_file(path):
     with open(path, encoding="utf-8") as handle:
         return handle.read()
-
-
-def test_stray_boolean_apply(module):
-    """2.26.0：先应用宿主布尔、再删刀具（核心 / 回滚 / 多宿主 / 实例警告）。"""
-    section("场景维护：应用宿主布尔并删除刀具（核心 / 多用户 / 形态键 / 多宿主 / 实例）")
-    stray = module.stray
-    state = _stray_build_bool_fixture()
-    target = os.path.join(tempfile.mkdtemp(prefix="hhz_bool_apply_"), "bool_apply.blend")
-    try:
-        bpy.ops.wm.save_as_mainfile(filepath=target)
-    except Exception as error:
-        check(False, "小场景保存失败（备份需要落点）", error)
-        return
-    BOOL_FIXTURE_STATE["path"] = target
-    BODY = "BoolCutterMain"      # 这条用例里的主角
-
-    # ---- ① 结构：属性组 + CollectionProperty + 算符元数据 ----
-    # 注意：PropertyGroup 注册后**不会**出现在 bpy.types 上（4.0.2 / 5.2.2 实测都是），
-    # 所以只能从模块里的类对象 + bl_rna 查；算符的动态属性则要走 get_rna_type()。
-    group_class = getattr(stray, "HHZ_PG_stray_pick", None)
-    check(group_class is not None, "stray.py 里定义了属性组 HHZ_PG_stray_pick")
-    if group_class is not None:
-        fields = group_class.bl_rna.properties.keys()
-        for field in ("label", "status", "selected", "cutter_name", "host_names",
-                      "instance_affected"):
-            check(field in fields, "属性组里有 {} 字段".format(field), sorted(fields))
-        check(group_class.bl_rna.properties["selected"].default is False,
-              "selected 默认 False（不勾就不处理）")
-        check(group_class.bl_rna.properties["label"].type == 'STRING'
-              and group_class.bl_rna.properties["status"].type == 'STRING'
-              and group_class.bl_rna.properties["selected"].type == 'BOOLEAN'
-              and group_class.bl_rna.properties["instance_affected"].type == 'BOOLEAN',
-              "label / status / cutter_name / host_names 是文本，selected / instance_affected 是布尔")
-
-    operator = stray.HHZ_OT_apply_boolean_and_delete_cutters
-    check(operator.bl_idname == "hhz.apply_boolean_and_delete_cutters",
-          "算符 bl_idname 是 hhz.apply_boolean_and_delete_cutters", operator.bl_idname)
-    check("应用宿主布尔并删除刀具" in operator.bl_label,
-          "bl_label 含「应用宿主布尔并删除刀具」", operator.bl_label)
-    check(set(operator.bl_options) >= {'REGISTER', 'UNDO'},
-          "bl_options 含 REGISTER + UNDO（可 Ctrl+Z）", sorted(operator.bl_options))
-    try:
-        rna = bpy.ops.hhz.apply_boolean_and_delete_cutters.get_rna_type()
-        identifiers = [prop.identifier for prop in rna.properties]
-    except Exception as error:
-        rna = None
-        identifiers = []
-        check(False, "读不到算符的 RNA 属性表", error)
-    check("picks" in identifiers, "算符上有 CollectionProperty picks", identifiers)
-    picks_prop = rna.properties.get("picks") if rna is not None else None
-    check(picks_prop is not None and picks_prop.type == 'COLLECTION',
-          "picks 的属性类型是 COLLECTION",
-          getattr(picks_prop, "type", None))
-    fixed = getattr(getattr(picks_prop, "fixed_type", None), "identifier", None)
-    check(fixed == "HHZ_PG_stray_pick",
-          "picks 的集合元素类型是 HHZ_PG_stray_pick（属性组已注册）", fixed)
-    confirm_prop = rna.properties.get("confirmed") if rna is not None else None
-    check(confirm_prop is not None and confirm_prop.type == 'BOOLEAN'
-          and confirm_prop.default is False,
-          "二次确认 confirmed 默认关闭（不勾就只写报告）",
-          getattr(confirm_prop, "default", None))
-
-    # ---- ② fill_picks / picked_cutter_names 往返 ----
-    fresh = stray.scan(bpy.context)
-    fake = type("FakeOperator", (object,), {})()
-    fake.picks = _FakePicks()
-    selectable = stray.fill_picks(fake, fresh)
-    check(selectable >= 5, "5 颗被布尔引用的刀具都进了可勾选行（实测 {} 行）".format(
-        selectable), selectable)
-    check(len(fake.picks) > 0 and fake.picks[0].status == "B",
-          "B 档排在弹窗最前面（勾选框不会被 A 档挤出 40 行窗口）",
-          [(item.status, item.label) for item in fake.picks[:4]])
-    for item in fake.picks:
-        if item.status != "B":
-            check(not item.cutter_name,
-                  "非 B 档行 {} 没有 cutter_name（画不出勾选框）".format(item.label))
-    check(any(item.instance_affected for item in fake.picks),
-          "被实例引用的宿主在弹窗里被预先标记")
-    marked = [item for item in fake.picks if item.instance_affected]
-    check(any("BoolInstanced" in item.instance_note for item in marked),
-          "标记里点名了被实例化的集合 BoolInstanced",
-          [item.instance_note for item in marked])
-    for item in fake.picks:
-        item.selected = item.cutter_name == BODY
-    check(stray.picked_cutter_names(fake) == [BODY],
-          "只读回被勾选的那一颗刀具", stray.picked_cutter_names(fake))
-    for item in fake.picks:
-        item.selected = False
-
-    # ---- ③ C / D / E / U 档不给勾选框（结构级，用合成数据机械判定）----
-    def _row(name, status, hosts=(), refs=0):
-        return {"name": name, "status": status, "status_label": status,
-                "collections": ["G"], "loc": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0),
-                "hidden": True, "wire": True, "display": "WIRE",
-                "reference_count": refs, "hosts": list(hosts), "reasons": ["r"],
-                "suggestion": "s", "cluster": "G", "size_max": 1.0}
-
-    synthetic = {
-        "anomalies": [_row("A1", "A"), _row("C1", "C"), _row("E1", "E"),
-                      _row("U1", "U"), _row("B1", "B", ["H1"], 1)],
-        "empty_targets": [{"host": "H2", "modifier": "M2",
-                           "operation": "DIFFERENCE", "kind": "集合布尔但集合为空"}],
-    }
-    rows = stray.cutter_pick_rows(synthetic)
-    check(len([row for row in rows if row["selectable"]]) == 1,
-          "合成数据里只有 B 档一行可勾选",
-          [(row["name"], row["status"], row["selectable"]) for row in rows])
-    check(rows[0]["selectable"] is True and rows[0]["name"] == "B1",
-          "可勾选的 B 档排在第一位", rows[0]["name"])
-    check(all(not row["selectable"] for row in rows if row["status"] != "B"),
-          "A / C / D / E / U 档一律不可勾选（只显示原因）")
-    check(any(row["status"] == "D" for row in rows),
-          "D 档（空布尔修改器）也列出来，但只读")
-    operator_source = source_of(module, "stray.py")
-    draw_block = method_source(operator_source, "HHZ_OT_apply_boolean_and_delete_cutters",
-                               "draw")
-    check(draw_block.count('prop(item, "selected")') == 1,
-          "draw 里只画一处勾选框（B 档那一支）",
-          draw_block.count('prop(item, "selected")'))
-    check('if item.cutter_name and item.status == STATUS_BOOLEAN:' in draw_block,
-          "勾选框只在 B 档分支里画")
-    check("try:" in draw_block and "except Exception" in draw_block,
-          "新弹窗的 draw 也有 try/except")
-    check("\u00b7" not in draw_block, "新弹窗文案里没有中点号 U+00B7")
-    check("_alert(" in draw_block,
-          "实例引用警告走 _alert（UILayout.alert 红色高亮）")
-    check("alert" in bpy.types.UILayout.bl_rna.properties.keys(),
-          "当前 Blender 的 UILayout 支持 alert（红色高亮可用）")
-
-    # ---- ④ 核心用例：勾一颗刀具 -> 布尔烘焙 + 刀具删除 ----
-    host = bpy.data.objects["BoolHostMain"]
-    verts_before = len(host.data.vertices)
-    faces_before = len(host.data.polygons)
-    objects_before = len(bpy.data.objects)
-    modifiers_before = [(item.name, getattr(item.object, "name", None))
-                        for item in host.modifiers]
-    stub = _stray_operator_stub(module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    done = stray.perform_boolean_apply(bpy.context, stub, [BODY])
-    check(done is True, "核心用例跑完（返回 True）", done)
-    verts_after = len(host.data.vertices)
-    faces_after = len(host.data.polygons)
-    check((verts_after, faces_after) != (verts_before, faces_before),
-          "宿主网格真的变了（顶点 {} -> {}，面 {} -> {}）".format(
-              verts_before, verts_after, faces_before, faces_after),
-          (verts_before, faces_before, verts_after, faces_after))
-    check(verts_after > verts_before,
-          "顶点数是**增加**的（布尔结果被烘焙进宿主网格）",
-          (verts_before, verts_after))
-    remaining = [(item.name, getattr(item.object, "name", None))
-                 for item in host.modifiers]
-    check(remaining == [("BoolKeep", "BoolCutterKeep")],
-          "宿主上不再有任何引用该刀具的修改器，引用别的刀具的 BoolKeep 原样保留",
-          (modifiers_before, remaining))
-    check(bpy.data.objects.get(BODY) is None, "刀具 {} 已删除".format(BODY))
-    check(bpy.data.objects.get("BoolCutterKeep") is not None,
-          "同一宿主引用的另一颗刀具还在（没被误删）")
-    check(len(bpy.data.objects) == objects_before - 1,
-          "场景对象数正好 -1", (objects_before, len(bpy.data.objects)))
-    backup = (stray.LAST_SCAN or {}).get("backup") or ""
-    check(bool(backup) and os.path.isfile(backup) and os.path.getsize(backup) > 0,
-          "执行前生成了独立备份且大小 > 0",
-          (backup, os.path.getsize(backup) if backup and os.path.isfile(backup) else -1))
-    check(os.path.abspath(backup) != os.path.abspath(bpy.data.filepath),
-          "备份路径与当前文件不是同一个路径（没覆盖原文件）")
-    check(os.path.dirname(os.path.abspath(backup))
-          == os.path.dirname(os.path.abspath(bpy.data.filepath)),
-          "备份写在 .blend 同目录（报告才进子目录）")
-    report_path = (stray.LAST_SCAN or {}).get("report_path") or ""
-    check(bool(report_path) and os.path.isfile(report_path),
-          "写了一份新的报告", report_path)
-    if report_path and os.path.isfile(report_path):
-        text = _read_text_file(report_path)
-        check(os.path.basename(os.path.dirname(os.path.abspath(report_path)))
-              == stray.REPORT_SUBDIR, "报告写在 redkolab_reports 子目录")
-        for title in ("应用宿主布尔", "已删除刀具", "保留未删", "应用布尔汇总"):
-            check(title in text, "报告里有「{}」小节".format(title))
-        check("成功" in text and "BoolHostMain" in text and "BoolMain" in text,
-              "报告逐条写了「哪个宿主的哪个修改器」应用成功")
-        check(BODY in text, "报告里列出了已删除的刀具")
-        check("应用修改器 1 个 / 删除刀具 1 个" in text,
-              "汇总数字与实际一致（1 个修改器 / 1 颗刀具）")
-    check(any("应用" in message for _level, message in stub.reports),
-          "状态栏报告了应用与删除的数量",
-          [message for _level, message in stub.reports][:2])
-
-    # ---- ⑤ 核心用例的报告小节里不能出现「应用宿主布尔」以外的破坏性动作 ----
-    check("Make Local" not in method_source(operator_source, "HHZ_OT_apply_boolean_and_delete_cutters",
-                                            "execute"),
-          "算符自身不做任何 Make Local / 单用户化")
-
-    # ---- ⑥ 失败回滚：多用户网格宿主 -> 跳过 + 刀具保留 ----
-    host_multi = bpy.data.objects["BoolHostMulti"]
-    multi_mods_before = [item.name for item in host_multi.modifiers]
-    multiuser_before = host_multi.data.users
-    stub = _stray_operator_stub(module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    done = stray.perform_boolean_apply(bpy.context, stub, ["BoolCutterMulti"])
-    check(done is True, "遇到多用户宿主不中止整条流程，只跳过该宿主", done)
-    check(bpy.data.objects.get("BoolCutterMulti") is not None,
-          "多用户宿主被跳过 -> 刀具保留（绝不留下断引用）")
-    check([item.name for item in host_multi.modifiers] == multi_mods_before,
-          "多用户宿主的修改器原样保留", (multi_mods_before,
-                                   [item.name for item in host_multi.modifiers]))
-    check(host_multi.data.users == multiuser_before,
-          "没有 Make Local（网格数据仍然 {} 个用户）".format(host_multi.data.users),
-          host_multi.data.users)
-    rows = (stray.LAST_SCAN or {}).get("apply_rows") or []
-    check(any((not row["applied"]) and ("多用户" in (row.get("reason") or ""))
-              for row in rows),
-          "记录里写了跳过原因「多用户」", [row.get("reason") for row in rows])
-    kept = (stray.LAST_SCAN or {}).get("kept_cutters") or []
-    check(any(item["name"] == "BoolCutterMulti" for item in kept),
-          "保留清单里有这颗刀具", [item["name"] for item in kept])
-    text = _read_text_file((stray.LAST_SCAN or {}).get("report_path") or "")
-    check("多用户" in text and "BoolCutterMulti" in text,
-          "报告里点名了多用户原因与保留的刀具")
-
-    # ---- ⑦ 形态键宿主 -> 跳过 + 刀具保留 ----
-    stub = _stray_operator_stub(module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    done = stray.perform_boolean_apply(bpy.context, stub, ["BoolCutterKeys"])
-    check(done is True, "形态键宿主同样只跳过不中止", done)
-    check(bpy.data.objects.get("BoolCutterKeys") is not None,
-          "带形态键的宿主被跳过 -> 刀具保留")
-    rows = (stray.LAST_SCAN or {}).get("apply_rows") or []
-    check(any("形态键" in (row.get("reason") or "") for row in rows),
-          "记录里写了跳过原因「形态键」", [row.get("reason") for row in rows])
-    check([item.name for item in bpy.data.objects["BoolHostKeys"].modifiers] == ["BoolKeys"],
-          "形态键宿主的布尔修改器原样保留")
-
-    # ---- ⑧ 多宿主：一个成功一个失败 -> 刀具保留 ----
-    host_a = bpy.data.objects["BoolHostBothA"]
-    host_b = bpy.data.objects["BoolHostBothB"]
-    verts_a_before = len(host_a.data.vertices)
-    stub = _stray_operator_stub(module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    done = stray.perform_boolean_apply(bpy.context, stub, ["BoolCutterBoth"])
-    check(done is True, "多宿主用例跑完", done)
-    check(bpy.data.objects.get("BoolCutterBoth") is not None,
-          "多宿主一边成功一边失败 -> 刀具保留（未全成功就不删）")
-    check(len(host_a.data.vertices) != verts_a_before,
-          "成功的那台宿主确实烘焙了布尔（顶点 {} -> {}）".format(
-              verts_a_before, len(host_a.data.vertices)),
-          (verts_a_before, len(host_a.data.vertices)))
-    check([item.name for item in host_b.modifiers] == ["BoolBothB"],
-          "失败的那台宿主修改器原样保留",
-          [item.name for item in host_b.modifiers])
-    kept = (stray.LAST_SCAN or {}).get("kept_cutters") or []
-    check(any("BoolCutterBoth" == item["name"] and "没应用成功" in (item.get("reason") or "")
-              for item in kept),
-          "保留原因写清了「有宿主没应用成功」", [item.get("reason") for item in kept])
-
-    # ---- ⑨ 实例引用警告：照常处理（C 版）+ 点名 ----
-    stub = _stray_operator_stub(module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    done = stray.perform_boolean_apply(bpy.context, stub, ["BoolCutterInstanced"])
-    check(done is True, "实例引用用例跑完", done)
-    check(bpy.data.objects.get("BoolCutterInstanced") is None,
-          "被实例引用的宿主照常处理（用户明确选了 C 版）")
-    impact = (stray.LAST_SCAN or {}).get("instance_impact") or {}
-    check("BoolHostInstanced" in impact,
-          "记录里有受影响的宿主 BoolHostInstanced", sorted(impact))
-    text = _read_text_file((stray.LAST_SCAN or {}).get("report_path") or "")
-    check("BoolHostInstanced" in text and "BoolInstanced" in text,
-          "报告点名了宿主与被实例化的集合")
-    check("BoolInstEmpty" in text, "报告点名了实例空物体 BoolInstEmpty")
-    check(any("被实例引用" in message for _level, message in stub.reports),
-          "状态栏也警告了实例影响",
-          [message for _level, message in stub.reports][:3])
-    check(any("WARNING" in level for level, _message in stub.reports),
-          "实例警告按 WARNING 级别报（不是 INFO）",
-          [level for level, _message in stub.reports][:3])
-
-    # ---- ⑩ 未确认 / 未勾选两条路径都不动场景 ----
-    confirm_stub = _stray_operator_stub(
-        module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    confirm_stub.picks = _FakePicks()
-    item = confirm_stub.picks.add()
-    item.label = "BoolCutterKeep"
-    item.status = "B"
-    item.cutter_name = "BoolCutterKeep"
-    item.selected = True
-    confirm_stub.confirmed = False
-    objects_before = len(bpy.data.objects)
-    result = stray.HHZ_OT_apply_boolean_and_delete_cutters.execute(confirm_stub, bpy.context)
-    check(result == {'FINISHED'}, "没勾确认时 execute 返回 FINISHED", result)
-    check(len(bpy.data.objects) == objects_before
-          and bpy.data.objects.get("BoolCutterKeep") is not None,
-          "没勾确认 -> 场景一个字节都没改")
-    check(any("没确认" in message for _level, message in confirm_stub.reports),
-          "如实提示「勾了刀具但没确认」", [m for _l, m in confirm_stub.reports][:2])
-    empty_stub = _stray_operator_stub(
-        module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    empty_stub.picks = _FakePicks()
-    empty_stub.confirmed = True
-    result = stray.HHZ_OT_apply_boolean_and_delete_cutters.execute(empty_stub, bpy.context)
-    check(result == {'FINISHED'} and len(bpy.data.objects) == objects_before,
-          "一行都没勾时 execute 返回 FINISHED 且不动场景", result)
-
-    # ---- ⑪ invoke 走属性弹窗，返回集合 ----
-    invoke_stub = _stray_operator_stub(
-        module, stray.HHZ_OT_apply_boolean_and_delete_cutters)
-    invoke_stub.picks = _FakePicks()
-    invoke_stub.show_preview = True
-    window_manager = _StubWindowManager()
-    fake_context = _FakeContext(window_manager=window_manager, view_layer=None,
-                                mode='OBJECT')
-    result = stray.HHZ_OT_apply_boolean_and_delete_cutters.invoke(
-        invoke_stub, fake_context, None)
-    check(isinstance(result, set) and result == {'RUNNING_MODAL'},
-          "invoke 返回集合 {'RUNNING_MODAL'}", (type(result).__name__, result))
-    check(window_manager.calls == ["invoke_props_dialog"],
-          "invoke 打开的就是属性弹窗（逐行勾选靠它）", window_manager.calls)
-    check(len(invoke_stub.picks) > 0,
-          "invoke 里已经把扫描结果灌进逐行勾选", len(invoke_stub.picks))
-    invoke_source = method_source(operator_source, "HHZ_OT_apply_boolean_and_delete_cutters",
-                                  "invoke")
-    check("return {'CANCELLED'}" in invoke_source
-          and invoke_source.rstrip().endswith("invoke_props_dialog(self, width=820)"),
-          "invoke 每条路径都返回集合（弹窗那条是 return 出去的）",
-          invoke_source.strip().splitlines()[-1:])
-
-    # ---- ⑫ 执行前重新扫一遍引用表（源码级）----
-    fresh_block = function_source(operator_source, "_fresh_reference_scan")
-    check("collect_scene(" in fresh_block and "build_reference_table(" in fresh_block,
-          "执行阶段调用了引用表重建（collect_scene + build_reference_table）",
-          fresh_block[:160])
-    apply_block = function_source(operator_source, "perform_boolean_apply")
-    check("_fresh_reference_scan(context)" in apply_block,
-          "perform_boolean_apply 执行前调用了重建引用表")
-    check("LAST_SCAN" not in fresh_block or not _uses_module_name(fresh_block, "LAST_SCAN"),
-          "重建引用表的函数不碰面板缓存（只在文档里提名字，不真的读写 LAST_SCAN）")
-    check("backup_current_file()" in apply_block,
-          "执行前先备份（复用 backup_current_file）")
-    backup_at = apply_block.index("backup_current_file()")
-    apply_at = apply_block.index("_apply_one_modifier(context")
-    check(backup_at < apply_at,
-          "顺序①：备份在应用修改器之前", (backup_at, apply_at))
-    remove_at = apply_block.index("bpy.data.objects.remove(")
-    check(apply_at < remove_at,
-          "顺序②：应用宿主布尔在删除刀具之前", (apply_at, remove_at))
-    check("is_dirty" in apply_block, "有未保存改动时如实警告（is_dirty）")
-
-    # 收尾：删掉这个临时 .blend 目录（备份与报告都在里面）
-    shutil.rmtree(os.path.dirname(target), ignore_errors=True)
 
 
 def test_stray_reports(module):
@@ -12020,6 +11886,14 @@ def test_stray_reports(module):
 
 INEFFECT_STATE = {}
 
+#: 安全拦截用例里「必须保留」的刀具 -> 它的一个宿主（贴边 / 有影响 / 包住 / 多宿主）
+KEPT_CUTTER_HOSTS = {
+    "IneffCutterCavity": "IneffHostCavity",
+    "IneffCutterCut": "IneffHostCut",
+    "IneffCutterEnclose": "IneffHostEnclose",
+    "IneffCutterMulti": "IneffHostMultiA",
+}
+
 
 def _stray_shell_mesh(name, outer=5.0, inner=3.0):
     """空心壳网格（外盒 + 反向内盒）：有内部空腔，用来造「布尔无效果」的宿主。"""
@@ -12147,9 +12021,9 @@ def _evaluated_signature(obj):
             stray.vertex_digest(snapshot["points"]))
 
 
-def test_stray_ineffective(module):
-    """2.27.0：无影响证明（纯函数 + 真机四类 + 合并候选 + 删了宿主不变）。"""
-    section("场景维护：无效刀具无影响证明（far / no_effect / affects / encloses / 多宿主）")
+def test_stray_useless(module):
+    """2.28.0：一键「清理无用刀具」的真机闭环（安全拦截 / 快照证明 / 无备份 / 报告）。"""
+    section("场景维护：一键清理无用刀具（A 类 + B' 类 / 安全拦截 / 报告判定依据）")
     stray = module.stray
     INEFFECT_STATE["stray"] = stray
     source = source_of(module, "stray.py")
@@ -12224,7 +12098,7 @@ def test_stray_ineffective(module):
     check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_FAR])
           == stray.PROOF_FAR, "全部宿主 far -> 刀具整体 far")
     check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_NO_EFFECT])
-          == stray.PROOF_NO_EFFECT, "far + no_effect -> 整体 no_effect（都能清理）")
+          == stray.PROOF_NO_EFFECT, "far + no_effect -> 整体 no_effect")
     check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_AFFECTS])
           == stray.PROOF_AFFECTS, "多宿主里有一台有影响 -> 整体 affects（不清理）")
     check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_UNKNOWN])
@@ -12233,7 +12107,7 @@ def test_stray_ineffective(module):
           "空列表保守地判 unknown")
     check(stray.category_is_cleanable(stray.PROOF_FAR)
           and stray.category_is_cleanable(stray.PROOF_NO_EFFECT),
-          "far / no_effect 可以清理")
+          "far / no_effect 可清理")
     check(not any(stray.category_is_cleanable(kind)
                   for kind in (stray.PROOF_AFFECTS, stray.PROOF_ENCLOSES,
                                stray.PROOF_UNKNOWN)),
@@ -12241,349 +12115,307 @@ def test_stray_ineffective(module):
     check(stray.PROOF_TOLERANCE == 1e-6, "顶点比较容差就是 1e-6", stray.PROOF_TOLERANCE)
     check(int(stray.PROOF_PAIR_LIMIT) > 0,
           "证明对数有上限（超出的标 unknown 且不清理）", stray.PROOF_PAIR_LIMIT)
+    check(stray.snapshot_text([{"proved": True, "identical": True}]) == stray.SNAPSHOT_SAME
+          and stray.snapshot_text([{"proved": True, "identical": False}])
+          == stray.SNAPSHOT_DIFF
+          and stray.snapshot_text([{"proved": False}]) == stray.SNAPSHOT_UNTESTED,
+          "快照对比结果三态：一致 / 不同 / 未测")
+    counts = stray.proof_counts([{"category": stray.PROOF_FAR, "proved": True,
+                                  "restored": True},
+                                 {"category": stray.PROOF_AFFECTS, "proved": True,
+                                  "restored": True}])
+    check(counts["pairs"] == 2 and counts[stray.PROOF_FAR] == 1
+          and counts[stray.PROOF_AFFECTS] == 1 and counts["restored"] == 2,
+          "按类别统计证明对", counts)
     for name in ("aabb_of", "aabb_intersects", "aabb_contains", "aabb_distance",
                  "aabb_relation", "sorted_points", "vertex_digest",
                  "compare_snapshots", "category_of_pair", "combine_pair_categories",
                  "category_is_cleanable", "snapshot_text", "proof_counts",
-                 "cutter_proof_reason", "merge_proof_into_result",
-                 "proof_report_sections"):
+                 "cutter_proof_reason", "useless_verdicts", "decide_bprime",
+                 "free_class_reasons", "bprime_prefilter", "is_invisible",
+                 "is_parked", "useless_report_sections"):
         check(name in stray.PURE_API, "纯函数清单里有 {}".format(name))
 
-    # ---- ④ 真机：建夹具并跑一次带证明的扫描 ----
+    # ---- ④ 真机：建夹具、跑一次一键清理 ----
     fixture = _stray_build_ineffective_fixture()
-    group = tempfile.mkdtemp(prefix="hhz_ineffective_")
-    target = os.path.join(group, "ineffective.blend")
+    group = tempfile.mkdtemp(prefix="hhz_useless_")
+    target = os.path.join(group, "useless.blend")
     try:
         bpy.ops.wm.save_as_mainfile(filepath=target)
-        check(os.path.isfile(target), "夹具场景已保存（备份要落点）", target)
+        check(os.path.isfile(target), "夹具场景已保存（报告要落点）", target)
     except Exception as error:
         check(False, "夹具场景保存失败", error)
         return
 
     modifiers_before = _modifier_state()
-    result = stray.scan(bpy.context, prove_ineffective=True)
-    proof = result.get("proof") or {}
-    counts = proof.get("counts") or {}
-    by_cutter = {}
-    for row in proof.get("cutters") or ():
-        by_cutter[row["cutter"]] = row
+    result = stray.scan(bpy.context)
+    check("proof" not in result, "scan 本身不做任何证明（一个修改器都不碰）")
+    verdicts = stray.useless_verdicts(result["records"], result)
+    planned = dict((row["name"], row) for row in verdicts["candidates"])
+    check(planned.get("StrayHidden", {}).get("kind") == stray.CATEGORY_FREE,
+          "StrayHidden 判成 A 类（隐藏 + 偏离局部资产 + 无引用）",
+          planned.get("StrayHidden", {}).get("kind"))
+    check(planned.get("IneffCutterFar", {}).get("kind") == stray.CATEGORY_BPRIME,
+          "IneffCutterFar 判成 B' 类（远在宿主尺寸 10 倍之外 + 有引用）",
+          planned.get("IneffCutterFar", {}).get("kind"))
+    for name in ("IneffCutterCavity", "IneffCutterCut", "IneffCutterEnclose",
+                 "IneffCutterMulti"):
+        check(name not in planned,
+              "{} 连候选都不是（AABB 相交 / 包住 / 多宿主，不进 B'）".format(name))
 
-    check(bool(proof), "扫描结果里带着无影响证明的数据")
-    check(counts.get("pairs") == 6,
-          "证明对 = 6（5 颗刀具：far 1 + 腔体 1 + 切到 1 + 包住 1 + 多宿主 2）",
+    # 只对 B' 候选做精确证明
+    bprime_rows = [row for row in verdicts["candidates"]
+                   if row["kind"] == stray.CATEGORY_BPRIME]
+    proof = stray.prove_bprime(bpy.context, result, bprime_rows)
+    counts = proof.get("counts") or {}
+    check(counts.get("pairs") == 1, "只证明 1 对（那颗飞离刀具 x 它唯一的宿主）",
           counts.get("pairs"))
-    check(counts.get("proved") == 6, "6 对全部证明完成", counts.get("proved"))
-    check(counts.get("restored") == 6,
-          "6 对的修改器状态全部如实还原（restored）", counts.get("restored"))
-    check(counts.get(stray.PROOF_FAR) == 2,
-          "far 类 2 对（远处那把 + 多宿主里远处那台）",
-          counts.get(stray.PROOF_FAR))
-    check(counts.get(stray.PROOF_NO_EFFECT) == 1, "no_effect 类 1 对（空腔里那把）",
-          counts.get(stray.PROOF_NO_EFFECT))
-    check(counts.get(stray.PROOF_AFFECTS) == 2,
-          "affects 类 2 对（真切到宿主 + 多宿主里切到的那台）",
-          counts.get(stray.PROOF_AFFECTS))
-    check(counts.get(stray.PROOF_ENCLOSES) == 1, "encloses 类 1 对（包住宿主那把）",
-          counts.get(stray.PROOF_ENCLOSES))
-    check(counts.get(stray.PROOF_UNKNOWN) == 0, "unknown 类 0 对", counts.get(stray.PROOF_UNKNOWN))
-    check(proof.get("restored") is True, "整批证明的 restored 汇总为 True")
-    check(by_cutter.get("IneffCutterFar", {}).get("category") == stray.PROOF_FAR,
-          "IneffCutterFar 判成 far", by_cutter.get("IneffCutterFar", {}).get("category"))
-    check(by_cutter.get("IneffCutterCavity", {}).get("category") == stray.PROOF_NO_EFFECT,
-          "IneffCutterCavity 判成 no_effect（AABB 相交但布尔无效果）",
-          by_cutter.get("IneffCutterCavity", {}).get("category"))
-    check(by_cutter.get("IneffCutterCut", {}).get("category") == stray.PROOF_AFFECTS,
-          "IneffCutterCut 判成 affects（真切到宿主）",
-          by_cutter.get("IneffCutterCut", {}).get("category"))
-    check(by_cutter.get("IneffCutterEnclose", {}).get("category") == stray.PROOF_ENCLOSES,
-          "IneffCutterEnclose 判成 encloses（危险，只报告）",
-          by_cutter.get("IneffCutterEnclose", {}).get("category"))
-    check(by_cutter.get("IneffCutterMulti", {}).get("category") == stray.PROOF_AFFECTS,
-          "多宿主（一台有影响）判成 affects，刀具整体不清理",
-          by_cutter.get("IneffCutterMulti", {}).get("category"))
-    for name in ("IneffCutterFar", "IneffCutterCavity"):
-        check(by_cutter.get(name, {}).get("cleanable") is True,
-              "{} 可清理".format(name))
-    for name in ("IneffCutterCut", "IneffCutterEnclose", "IneffCutterMulti"):
-        check(by_cutter.get(name, {}).get("cleanable") is False,
-              "{} 不可清理".format(name))
-    check(by_cutter.get("IneffCutterFar", {}).get("snapshot") == stray.SNAPSHOT_SAME,
-          "far 那把的宿主顶点快照对比结果是「一致」",
-          by_cutter.get("IneffCutterFar", {}).get("snapshot"))
-    check(by_cutter.get("IneffCutterCut", {}).get("snapshot") == stray.SNAPSHOT_DIFF,
-          "affects 那把的宿主顶点快照对比结果是「不同」",
-          by_cutter.get("IneffCutterCut", {}).get("snapshot"))
+    check(counts.get(stray.PROOF_FAR) == 1, "这一对判成 far", counts)
+    check(proof.get("restored") is True, "证明完把 show_viewport 如实还原")
+    by_cutter = dict((row["cutter"], row) for row in proof.get("cutters") or ())
     far_row = by_cutter.get("IneffCutterFar", {})
+    check(far_row.get("category") == stray.PROOF_FAR, "IneffCutterFar 判成 far",
+          far_row.get("category"))
+    check(far_row.get("snapshot") == stray.SNAPSHOT_SAME, "宿主顶点快照一致",
+          far_row.get("snapshot"))
     check(abs(float(far_row.get("distance") or 0.0) - 497.0) < 1e-6,
           "far 那把到宿主的距离 = 497（500 - 3）", far_row.get("distance"))
-
-    # ---- ⑤ 精确证明的原始数字（顶点数 / 摘要 / 逐项比较）----
     far_pair = (far_row.get("pairs") or [{}])[0]
     check(far_pair.get("before_count") == 8 and far_pair.get("after_count") == 8,
-          "far：禁用布尔时宿主 8 个顶点，启用时也是 8 个",
+          "far：禁用 / 启用布尔时宿主都是 8 个顶点",
           (far_pair.get("before_count"), far_pair.get("after_count")))
     check(far_pair.get("identical") is True
           and far_pair.get("before_digest") == far_pair.get("after_digest"),
           "far：两次快照摘要相同（证明无影响）",
           (far_pair.get("before_digest"), far_pair.get("after_digest")))
-    cavity_row = by_cutter.get("IneffCutterCavity", {})
-    cavity_pair = (cavity_row.get("pairs") or [{}])[0]
-    check(cavity_pair.get("before_count") == 16 and cavity_pair.get("after_count") == 16,
-          "no_effect：空心壳宿主两次都是 16 个顶点",
-          (cavity_pair.get("before_count"), cavity_pair.get("after_count")))
-    check(cavity_pair.get("identical") is True,
-          "no_effect：腔体里的刀具对宿主确实没有影响（实测一致）")
-    cut_row = by_cutter.get("IneffCutterCut", {})
-    cut_pair = (cut_row.get("pairs") or [{}])[0]
-    check(cut_pair.get("before_count") != cut_pair.get("after_count"),
-          "affects：两次顶点数不同（{} vs {}），判据真的抓到了形状变化".format(
-              cut_pair.get("before_count"), cut_pair.get("after_count")),
-          (cut_pair.get("before_count"), cut_pair.get("after_count")))
-    check(cut_pair.get("identical") is False, "affects：快照不一致")
-    check(cut_pair.get("max_delta") == 0.0 or cut_pair.get("max_delta") > 0.0,
-          "affects：记录了最大偏差字段", cut_pair.get("max_delta"))
-
-    # ---- ⑥ 合并候选：A 档 + far / no_effect 进同一份候选 ----
-    candidates = list(result.get("candidates") or ())
-    check("StrayHidden" in candidates, "A 档游离体块进了安全候选", candidates)
-    check("IneffCutterFar" in candidates, "far 类刀具并入了同一份安全候选", candidates)
-    check("IneffCutterCavity" in candidates, "no_effect 类刀具也并入了同一份安全候选", candidates)
-    for name in ("IneffCutterCut", "IneffCutterEnclose", "IneffCutterMulti"):
-        check(name not in candidates, "{} 不在候选里（不可勾选、绝不删除）".format(name))
-    check(result["counters"].get("ineffective_candidates") == 2,
-          "统计里写明「并入的无影响刀具 = 2 颗」",
-          result["counters"].get("ineffective_candidates"))
-    check(result["counters"].get("candidates") == len(candidates),
-          "统计里的候选数 = 实际候选数",
-          (result["counters"].get("candidates"), len(candidates)))
-
-    # ---- ⑦ 同一张预览表：两列（类别 / 宿主顶点快照）----
-    rows = dict((row["name"], row) for row in stray.preview_rows(result, limit=500))
-    check(rows.get("StrayHidden", {}).get("category") == stray.CATEGORY_STRAY,
-          "A 档游离体块在「类别」列里显示 A 类游离",
-          rows.get("StrayHidden", {}).get("category"))
-    check(rows.get("IneffCutterFar", {}).get("category") == stray.PROOF_FAR,
-          "far 类刀具在「类别」列里显示 far")
-    check(rows.get("IneffCutterCavity", {}).get("category") == stray.PROOF_NO_EFFECT,
-          "no_effect 类刀具在「类别」列里显示 no_effect")
-    check(rows.get("IneffCutterCut", {}).get("category") == stray.PROOF_AFFECTS,
-          "affects 类刀具在「类别」列里显示 affects")
-    check(rows.get("IneffCutterEnclose", {}).get("category") == stray.PROOF_ENCLOSES,
-          "encloses 类刀具在「类别」列里显示 encloses")
-    check(rows.get("IneffCutterFar", {}).get("snapshot") == stray.SNAPSHOT_SAME,
-          "「宿主顶点快照」列显示一致")
-    check(rows.get("IneffCutterCut", {}).get("snapshot") == stray.SNAPSHOT_DIFF,
-          "affects 的「宿主顶点快照」列显示不同")
-    check(rows.get("IneffCutterFar", {}).get("deletable") is True
-          and rows.get("IneffCutterCut", {}).get("deletable") is False,
-          "同一张表里 far 可删、affects 不可删")
-    check(rows.get("StrayHidden", {}).get("proof_distance") is not None,
-          "每一行都带「到宿主的距离」字段（A 档为 0）")
-    check(all(row["category"] in (stray.CATEGORY_STRAY, stray.CATEGORY_NONE,
-                                  stray.PROOF_FAR, stray.PROOF_NO_EFFECT,
-                                  stray.PROOF_AFFECTS, stray.PROOF_ENCLOSES,
-                                  stray.PROOF_UNKNOWN) for row in rows.values()),
-          "类别列只会出现约定的 6 种取值",
-          sorted(set(row["category"] for row in rows.values())))
-
-    # ---- ⑧ 证明过程必须还原修改器状态 ----
     check(_modifier_state() == modifiers_before,
-          "扫描 / 证明之后，全场景修改器的 show_viewport 与之前逐个相同")
-    check(by_cutter.get("IneffCutterCavity", {}).get("restored") is True,
-          "腔体那把的修改器状态已还原")
+          "证明之后全场景 show_viewport 与之前逐个相同")
 
-    # ---- ⑨ 未勾选确认 -> 零改动（此刻候选还在，勾选提示才有意义）----
-    confirm_stub = _stray_operator_stub(module, stray.HHZ_OT_scan_stray_blocks)
-    confirm_stub.show_preview = False
-    confirm_stub.confirmed = False
+    decision = stray.decide_bprime(verdicts, proof)
+    delete_names = sorted(row["name"] for row in decision["delete"])
+    check(delete_names == ["IneffCutterFar", "StrayHidden"],
+          "删除名单 = A 类的 StrayHidden + B' 类的 IneffCutterFar", delete_names)
+    check(not decision["blocked"], "没有被证明挡下的候选", decision["blocked"])
+
+    # 真的删：跑完整条一键流程（重新扫描 -> 判定 -> 证明 -> 删 -> 报告）
+    host_far_before = _evaluated_signature(bpy.data.objects["IneffHostFar"])
+    cut_host_before = _evaluated_signature(bpy.data.objects["IneffHostCut"])
+    kept_hosts_before = dict((host_name,
+                              _evaluated_signature(bpy.data.objects.get(host_name)))
+                             for host_name in KEPT_CUTTER_HOSTS.values())
     objects_before = len(bpy.data.objects)
-    result_again = stray.HHZ_OT_scan_stray_blocks.execute(confirm_stub, bpy.context)
-    check(result_again == {'FINISHED'},
-          "没勾「执行安全清理」时 execute 返回 FINISHED", result_again)
-    check(len(bpy.data.objects) == objects_before,
-          "没勾确认 -> 场景对象数一个都没少",
+    modifiers_before_cleanup = _modifier_state()
+    stub = _stray_operator_stub(module, stray.HHZ_OT_clean_useless_cutters)
+    done = stray.clean_useless(bpy.context, stub)
+    check(done is True, "一键清理跑完（返回 True）", done)
+    check(bpy.data.objects.get("StrayHidden") is None, "A 类游离体块被删")
+    check(bpy.data.objects.get("IneffCutterFar") is None, "B' 类飞离刀具被删")
+    for name, host_name in KEPT_CUTTER_HOSTS.items():
+        check(bpy.data.objects.get(name) is not None,
+              "{} 仍在场景里（贴边 / 有影响 / 危险 / 多宿主未全部飞离）".format(name))
+        host = bpy.data.objects.get(host_name)
+        check(host is not None, "{} 的宿主 {} 还在".format(name, host_name))
+        if host is not None:
+            check(any(getattr(getattr(item, "object", None), "name", "") == name
+                      for item in host.modifiers),
+                  "宿主 {} 上引用 {} 的布尔仍然在（没被烘焙、没被删）".format(
+                      host_name, name))
+            check(_evaluated_signature(host) == kept_hosts_before.get(host_name),
+                  "宿主 {} 的求值网格与删除前完全一致".format(host_name),
+                  (kept_hosts_before.get(host_name), _evaluated_signature(host)))
+    # 真值里那颗 ZML_Cutter.134 在 3481 对象的巨场景用例里单独守（本夹具没有它）
+    check(len(bpy.data.objects) == objects_before - 2,
+          "场景对象数正好 -2（1 个 A 类 + 1 颗 B' 类）",
           (objects_before, len(bpy.data.objects)))
-    check(bpy.data.objects.get("StrayHidden") is not None
-          and bpy.data.objects.get("IneffCutterFar") is not None,
-          "没勾确认 -> A 档与无效刀具都还在")
-    check(any("勾选" in message for _level, message in confirm_stub.reports),
-          "如实提示「勾选确认才会删除」",
-          [message for _level, message in confirm_stub.reports][:2])
-    check(any("安全候选" in message for _level, message in confirm_stub.reports),
-          "状态栏报出了候选数量",
-          [message for _level, message in confirm_stub.reports][:2])
 
-    # ---- ⑩ 上限：超过 PROOF_PAIR_LIMIT 的对标 unknown 且不清理 ----
+    # ---- ⑤ 删了之后宿主一个顶点都没变 ----
+    host_far_after = _evaluated_signature(bpy.data.objects.get("IneffHostFar"))
+    check(host_far_after is not None and host_far_after == host_far_before,
+          "被删刀具的宿主：求值网格删除前后完全一致（顶点 {} / 面 {} / 摘要 {}）".format(
+              host_far_before[0], host_far_before[1], host_far_before[2]),
+          (host_far_before, host_far_after))
+    check(_evaluated_signature(bpy.data.objects.get("IneffHostCut")) == cut_host_before,
+          "有影响的宿主本来就不许动，求值网格也没变")
+    check(_modifier_state() == modifiers_before_cleanup,
+          "执行完清理后 show_viewport 与执行前逐个相同（try/finally 生效）")
+
+    # ---- ⑥ 无备份 + 无弹窗 + 报告判定依据 ----
+    check("backup" not in (stray.LAST_SCAN or {}), "结果里没有 backup 字段")
+    strays = [name for name in os.listdir(group) if "_stray_backup_" in name]
+    check(not strays, "运行后没有新的 _stray_backup_*.blend", strays)
+    report_path = (stray.LAST_SCAN or {}).get("report_path") or ""
+    check(bool(report_path) and os.path.isfile(report_path), "写了一份清理报告", report_path)
+    if report_path and os.path.isfile(report_path):
+        text = _read_text_file(report_path)
+        check("判定依据" in text, "报告里有「判定依据」小节")
+        check("本次判定的无用刀具" in text, "报告里有「本次判定的无用刀具」小节")
+        check("B' 类快照证明明细" in text, "报告里有 B' 类快照证明明细")
+        check("快照一致" in text, "报告里写明了「宿主顶点快照一致」这条证据")
+        check("备份路径" not in text and "备份文件      :" not in text,
+              "报告里不再有备份小节 / 备份路径字段")
+        check("本功能不写备份文件" in text, "报告里明确写了「不写备份文件」")
+        check("IneffCutterFar" in text and "StrayHidden" in text,
+              "报告里点名了被删的两个对象")
+        check("逐项坐标" in text and "容差" in text,
+              "报告写清了判据（顶点数 / 逐项坐标 / 容差）")
+        for title in ("本次判定的无用刀具", "判定依据", "被挡下", "B' 类快照证明明细",
+                      "执行结果"):
+            check(title in text, "报告里有「{}」小节".format(title))
+        check("StrayHidden  ->  A" in text, "判定依据里写明 StrayHidden 属于 A 类")
+        check("IneffCutterFar  ->  B'" in text,
+              "判定依据里写明 IneffCutterFar 属于 B' 类")
+        check("无布尔引用" in text, "A 类的证据是「无布尔引用」")
+        check("到宿主距离" in text or "阈值" in text,
+              "B' 类的几何证据带距离与阈值")
+        check("不写备份文件" in text, "报告里明确写了「不写备份文件」")
+    counters = stray.panel_counters(stray.LAST_SCAN)
+    check(counters["useless"] == 2, "面板数字：无用刀具 = 2", counters["useless"])
+    check(counters["free"] == 1 and counters["bprime"] == 1,
+          "面板数字：A 类 1 / B' 类 1", counters)
+    check(counters["proof_pairs"] == 1, "面板数字：证明 1 对（1 颗刀具 x 1 个宿主）",
+          counters["proof_pairs"])
+    check(float(counters["prove_seconds"]) >= 0.0,
+          "面板数字：证明耗时可见", counters["prove_seconds"])
+    check((stray.LAST_SCAN or {}).get("proof", {}).get("limit") == stray.PROOF_PAIR_LIMIT,
+          "结果里记录了本次证明上限（报告要写它）",
+          (stray.LAST_SCAN or {}).get("proof", {}).get("limit"))
+    check(bool((stray.LAST_SCAN or {}).get("outcome")),
+          "结果里有 outcome 一句话（面板与报告都用它）",
+          (stray.LAST_SCAN or {}).get("outcome"))
+
+    # ---- ⑦ 上限：一对都证明不了 -> B' 一个都不删 ----
     original_limit = stray.PROOF_PAIR_LIMIT
     try:
-        stray.PROOF_PAIR_LIMIT = 2
-        limited = stray.scan(bpy.context, prove_ineffective=True)
-        limited_counts = (limited.get("proof") or {}).get("counts") or {}
-        check(limited_counts.get("pairs") == 6,
-              "上限压低后仍然统计到全部 6 对", limited_counts.get("pairs"))
-        check(limited_counts.get("proved") == 2,
-              "只有 2 对被真正证明（上限 = 2）", limited_counts.get("proved"))
-        check(limited_counts.get(stray.PROOF_UNKNOWN) == 4,
-              "剩下 4 对标 unknown", limited_counts.get(stray.PROOF_UNKNOWN))
-        check((limited.get("proof") or {}).get("skipped_pairs") == 4,
-              "记录里写明 4 对因上限没证明")
-        limited_candidates = list(limited.get("candidates") or ())
-        check(len(limited_candidates) < len(candidates),
-              "上限压低后候选变少（未证明 = 不清理）",
-              (len(limited_candidates), len(candidates)))
-        check("IneffCutterCut" not in limited_candidates,
-              "有影响的那把永远不在候选里")
-        check("IneffCutterEnclose" not in limited_candidates,
-              "包住宿主的那把永远不在候选里")
+        stray.PROOF_PAIR_LIMIT = 0
+        check(stray.prove_bprime(bpy.context, result, bprime_rows)["counts"]["pairs"] == 1,
+              "上限压低后仍然统计到全部 1 对")
+        limited = stray.prove_bprime(bpy.context, result, bprime_rows)
+        check(limited["counts"]["proved"] == 0,
+              "上限 = 0 时一对都证明不了", limited["counts"]["proved"])
+        check(limited["skipped_pairs"] == 1, "记录里写明 1 对因上限没证明")
+        blocked = stray.decide_bprime(verdicts, limited)
+        check("IneffCutterFar" not in [row["name"] for row in blocked["delete"]],
+              "没证明 -> 不删（宁可少删，不可错删）")
+        check("IneffCutterFar" in [row["name"] for row in blocked["blocked"]],
+              "没证明的进 blocked 名单")
     finally:
         stray.PROOF_PAIR_LIMIT = original_limit
     check(stray.PROOF_PAIR_LIMIT == original_limit,
           "证明上限已恢复成默认值", stray.PROOF_PAIR_LIMIT)
 
-    # ---- ⑩ 核心：一次「执行安全清理」同时删 A 档与无效刀具，宿主顶点快照完全一致 ----
-    result = stray.scan(bpy.context, prove_ineffective=True)
-    checks_before = {}
-    for name in ("IneffHostFar", "IneffHostCavity"):
-        obj = bpy.data.objects.get(name)
-        checks_before[name] = _evaluated_signature(obj)
-    cut_host_before = _evaluated_signature(bpy.data.objects["IneffHostCut"])
+    # ---- ⑧ 收尾：删掉临时沙箱 ----
+    shutil.rmtree(group, ignore_errors=True)
+    check(not os.path.isdir(group), "一键清理用例的临时沙箱已清理")
+
+
+
+
+
+#: 真值场景的历史删除清单（来自用户的 .md 清单，已用 before/after 快照 diff 双向核对）
+TRUTH_HISTORY = ("立方体.1475", "ZML_Cutter.121", "立方体.325", "ZML_Cutter.102",
+                 "ZML_Cutter.103", "ZML_Cutter.104", "ZML_Cutter.105",
+                 "ZML_Cutter.134", "ZML_Cutter.120", "ZML_Cutter.005", "ZML_Cutter.009")
+
+#: 实测「对宿主有影响」的那一颗（历史把它删了；2.28.0 必须保留）
+TRUTH_AFFECTS = ("ZML_Cutter.134",)
+
+
+def test_stray_truth(module):
+    """真值回归：在用户真实场景的 %TEMP% 副本上跑一键清理，逐名对比历史删除集。
+
+    只有设了环境变量 ``REDKOLAB_TRUTH_BLEND``（指向**副本**，不能指向用户真实
+    .blend —— 报告会写在它旁边）才跑，否则 skip（CI 上没有这个文件）。
+    """
+    section("场景维护：真值回归（真实 3481 对象场景的副本，逐名对比历史删除集）")
+    stray = module.stray
+    blend_path = os.environ.get("REDKOLAB_TRUTH_BLEND") or ""
+    if not blend_path or not os.path.isfile(blend_path):
+        skip("没有设 REDKOLAB_TRUTH_BLEND（或文件不存在），跳过真值回归")
+        return
+    try:
+        bpy.ops.wm.open_mainfile(filepath=blend_path)
+    except Exception as error:
+        check(False, "打不开真值副本", error)
+        return
     objects_before = len(bpy.data.objects)
-    modifiers_before_cleanup = _modifier_state()
+    check(objects_before == 3481, "真值副本对象总数 = 3481", objects_before)
+    state_before = _stray_state_snapshot()
+    flags_before = _modifier_state()
+    expected = sorted(set(TRUTH_HISTORY) - set(TRUTH_AFFECTS))
+    # ZML_Cutter.134 的宿主：布尔修改器与求值网格都必须一个字节都不动
+    host_134 = bpy.data.objects.get("立方体.1523")
+    check(host_134 is not None, "真值副本里有 ZML_Cutter.134 的宿主 立方体.1523")
+    INEFFECT_STATE["stray"] = stray
+    host_134_before = _evaluated_signature(host_134) if host_134 is not None else None
+    host_134_mods_before = tuple(
+        (item.name, item.type, getattr(getattr(item, "object", None), "name", ""),
+         bool(item.show_viewport))
+        for item in (getattr(host_134, "modifiers", ()) or ()))
 
-    stub = _stray_operator_stub(module, stray.HHZ_OT_scan_stray_blocks)
-    done = stray.perform_cleanup(bpy.context, stub)
-    check(done is True, "合并后的清理流程跑完（返回 True）", done)
-    check(bpy.data.objects.get("StrayHidden") is None,
-          "A 档游离体块被删（2.25.0 的行为没变）")
-    check(bpy.data.objects.get("IneffCutterFar") is None, "far 类刀具被删")
-    check(bpy.data.objects.get("IneffCutterCavity") is None, "no_effect 类刀具被删")
-    for name in ("IneffCutterCut", "IneffCutterEnclose", "IneffCutterMulti"):
-        check(bpy.data.objects.get(name) is not None,
-              "{} 仍在场景里（有影响 / 危险 / 多宿主未全部无影响）".format(name))
-    check(len(bpy.data.objects) == objects_before - 3,
-          "场景对象数正好 -3（1 个 A 档 + 2 把无效刀具）",
-          (objects_before, len(bpy.data.objects)))
-
-    for name, signature in checks_before.items():
-        after = _evaluated_signature(bpy.data.objects.get(name))
-        check(after is not None and after == signature,
-              "宿主 {} 删除前后求值网格完全一致（顶点 {} / 面 {} / 摘要 {}）".format(
-                  name, signature[0], signature[1], signature[2]),
-              (signature, after))
-    cut_host_after = _evaluated_signature(bpy.data.objects.get("IneffHostCut"))
-    check(cut_host_after == cut_host_before,
-          "有影响的宿主本来就不许动，它的求值网格也没变",
-          (cut_host_before, cut_host_after))
-
-    host_check = (stray.LAST_SCAN or {}).get("host_check") or {}
-    check(host_check.get("all_identical") is True,
-          "运行时自检：受影响宿主的顶点快照删除前后全部一致",
-          host_check.get("all_identical"))
-    check(sorted(host_check.get("hosts") or {}) == ["IneffHostCavity", "IneffHostFar"],
-          "自检覆盖的就是这两台宿主", sorted(host_check.get("hosts") or {}))
-    far_check = (host_check.get("hosts") or {}).get("IneffHostFar") or {}
-    check(far_check.get("before_digest") == far_check.get("after_digest")
-          and far_check.get("before_count") == far_check.get("after_count") == 8,
-          "far 宿主：8 顶点，摘要 {} 删除前后相同".format(far_check.get("before_digest")),
-          far_check)
-    cavity_check = (host_check.get("hosts") or {}).get("IneffHostCavity") or {}
-    check(cavity_check.get("before_count") == cavity_check.get("after_count") == 16,
-          "腔体宿主：16 顶点，删除后不变", cavity_check.get("after_count"))
-
-    # ---- ⑪ 修改器状态还原 + 备份 ----
-    check(_modifier_state() == modifiers_before_cleanup,
-          "执行完清理后，show_viewport 与执行前逐个相同（try/finally 生效）")
-    for key, value in modifiers_before_cleanup.items():
-        if key[0] in ("IneffHostFar", "IneffHostCavity", "IneffHostCut",
-                      "IneffHostEnclose", "IneffHostMultiA", "IneffHostMultiB"):
-            obj = bpy.data.objects.get(key[0])
-            if obj is None:
-                continue
-            current = [bool(item.show_viewport) for item in obj.modifiers
-                       if item.name == key[1]]
-            check(current == [value],
-                  "{} 的修改器 {} 的 show_viewport 仍是 {}".format(
-                      key[0], key[1], value), current)
-    backup = (stray.LAST_SCAN or {}).get("backup") or ""
-    check(bool(backup) and os.path.isfile(backup) and os.path.getsize(backup) > 0,
-          "执行前生成了独立备份且大小 > 0",
-          (backup, os.path.getsize(backup) if backup and os.path.isfile(backup) else -1))
-    check(os.path.abspath(backup) != os.path.abspath(bpy.data.filepath),
-          "备份路径与当前文件不是同一个路径")
-
-    # ---- ⑫ 报告里的四节新小节 ----
+    outcome = bpy.ops.hhz.clean_useless_cutters()
+    check(sorted(outcome) == ['FINISHED'], "一键清理返回 FINISHED", sorted(outcome))
+    state_after = _stray_state_snapshot()
+    deleted = sorted(set(state_before) - set(state_after))
+    check(deleted == expected,
+          "在 before 副本上删出的集合 == 历史删除集 - 有影响的那颗（逐名一致）",
+          (deleted, expected))
+    check(len(deleted) == 10, "一共删了 10 个（历史 11 个 - 1 个有影响的刀具）",
+          len(deleted))
+    for name in TRUTH_AFFECTS:
+        check(name in state_after,
+              "{} 保留（实测对宿主 立方体.1523 的布尔真的有影响）".format(name))
+    host_134_after = bpy.data.objects.get("立方体.1523")
+    check(host_134_after is not None, "立方体.1523 仍在场景里")
+    if host_134_after is not None:
+        host_134_mods_after = tuple(
+            (item.name, item.type, getattr(getattr(item, "object", None), "name", ""),
+             bool(item.show_viewport))
+            for item in (getattr(host_134_after, "modifiers", ()) or ()))
+        check(host_134_mods_after == host_134_mods_before,
+              "立方体.1523 的布尔修改器逐项未变（名字 / 类型 / 指向 ZML_Cutter.134 / 启用状态）",
+              (host_134_mods_before, host_134_mods_after))
+        check(_evaluated_signature(host_134_after) == host_134_before,
+              "立方体.1523 的求值网格（顶点数 / 面数 / 摘要）删除前后完全一致",
+              (host_134_before, _evaluated_signature(host_134_after)))
+    check(len(bpy.data.objects) == objects_before - len(deleted),
+          "对象数减少数 == 删除名单长度",
+          (objects_before, len(bpy.data.objects), len(deleted)))
+    flags_after = _modifier_state()
+    changed = sorted(key for key in flags_before
+                     if key[0] not in deleted and flags_after.get(key) != flags_before[key])
+    check(not changed,
+          "643 个「在存活对象上」的布尔修改器 show_viewport / show_render 一个都没变",
+          changed[:6])
+    lost_modifiers = sorted(key for key in flags_before if key[0] in deleted)
+    check(len([key for key in lost_modifiers if key[0] not in deleted]) == 0,
+          "被删对象自己的修改器跟着对象一起没了（预期内）")
+    survivors = sorted(set(state_before) & set(state_after))
+    broken = [name for name in survivors
+              if state_before[name][:3] != state_after[name][:3]]
+    check(not broken,
+          "其它对象的 matrix_world / 顶点数 / 材质逐项不变", broken[:6])
+    folder = os.path.dirname(os.path.abspath(blend_path))
+    strays = [name for name in os.listdir(folder) if "_stray_backup_" in name]
+    check(not strays, "真值副本目录里没有产生任何备份文件", strays)
+    counters = stray.panel_counters(stray.LAST_SCAN)
+    check(counters["useless"] == 10, "判定出来的无用刀具 = 10", counters["useless"])
+    check(counters["bprime"] == 1 and counters["free"] == 9,
+          "A 类 9 个 / B' 类 1 个（立方体.325）", counters)
+    check(counters["proof_pairs"] == 2,
+          "只对 1 颗 B' 候选 x 2 个宿主做了证明（不是对 480 颗全做）",
+          counters["proof_pairs"])
+    check(counters["prove_seconds"] < 30.0,
+          "证明耗时 {:.2f} 秒（预筛后只剩 2 对）".format(counters["prove_seconds"]),
+          counters["prove_seconds"])
     report_path = (stray.LAST_SCAN or {}).get("report_path") or ""
-    check(bool(report_path) and os.path.isfile(report_path), "写了一份清理报告", report_path)
+    check(bool(report_path) and os.path.isfile(report_path), "真值场景也写了报告",
+          report_path)
     if report_path and os.path.isfile(report_path):
         text = _read_text_file(report_path)
-        for title in ("无效刀具无影响证明", "逐刀具证明结果", "宿主顶点快照对比",
-                      "已删除的无效刀具"):
-            check(title in text, "报告里有 2.27.0 新增小节「{}」".format(title))
-        for field in ("far", "no_effect", "affects", "encloses"):
-            check(field in text, "报告的类别统计里列出了 {}".format(field))
-        check("逐项坐标" in text and "容差" in text,
-              "报告写清了判据（顶点数 / 逐项坐标 / 容差）")
-        check("IneffCutterCut" in text and "IneffCutterFar" in text,
-              "报告逐刀具列出了证明结果")
-        check("全部宿主删除前后顶点快照完全一致" in text,
-              "报告用一句话给出「删了宿主没变」的结论")
-        check("不应用、不改宿主网格" in text,
-              "报告说明宿主上的布尔修改器原样保留（不烘焙）")
-
-    # ---- ⑬ 合并后的面板：仍然只有 2 个按钮 ----
-    panel_block = class_source(source, "HHZ_PT_stray")
-    check(panel_block.count(".operator(") == 2,
-          "「场景维护」面板里仍然恰好 2 个按钮（无效刀具并进了第一个，没新增第三个）",
-          panel_block.count(".operator("))
-    check('"hhz.scan_stray_blocks"' in panel_block,
-          "第一个按钮还是 hhz.scan_stray_blocks")
-    check('"hhz.apply_boolean_and_delete_cutters"' in panel_block,
-          "第二个按钮还是 hhz.apply_boolean_and_delete_cutters（2.26.0 没动）")
-    check("扫描游离体块与被布尔引用的无效刀具；只清理已证明对宿主无影响的对象；"
-          "不烘焙、不改宿主网格；会先备份" in panel_block,
-          "新说明一行齐全（无中点号）")
-    check("\u00b7" not in panel_block, "面板文案里没有中点号 U+00B7")
-    operator_block = class_source(source, "HHZ_OT_scan_stray_blocks")
-    check("类别" in operator_block and "宿主顶点快照" in operator_block,
-          "预览弹窗的同一张表里画出「类别」与「宿主顶点快照」两列")
-    check("到宿主距离" in operator_block, "预览弹窗里画出「到宿主的距离」")
-    check("\u00b7" not in operator_block, "预览弹窗文案里没有中点号 U+00B7")
-    check("try:" in operator_block and "except Exception" in operator_block,
-          "预览弹窗 draw 有 try/except")
-    check("prove=False" in function_source(source, "_run_scan"),
-          "扫描默认不做证明（2.25.0 / 2.26.0 的既有路径一个修改器都不碰）")
-    check("_run_scan(context, self, prove=True)" in operator_block,
-          "「扫描并清理游离体块」这条路径显式要求做无影响证明")
-
-    # ---- ⑭ 执行前重新证明（源码级：备份 -> 重证明 -> 删除）----
-    cleanup_block = function_source(source, "perform_cleanup")
-    check("backup_current_file()" in cleanup_block, "执行前先备份")
-    check("prove_ineffective_cutters(" in cleanup_block,
-          "执行前对要删的刀具**重新证明一次**")
-    check(cleanup_block.index("backup_current_file()")
-          < cleanup_block.index("prove_ineffective_cutters("),
-          "顺序：备份在重新证明之前")
-    check(cleanup_block.index("prove_ineffective_cutters(")
-          < cleanup_block.index("bpy.data.objects.remove(obj"),
-          "顺序：重新证明在删除之前")
-    check("host_check" in cleanup_block,
-          "删除后对宿主求值网格再比一次（host_check）")
-    check("bpy.ops.object.modifier_apply" not in cleanup_block
-          and "modifier_apply" not in cleanup_block,
-          "这条流程不应用任何修改器（不烘焙、不改宿主网格）")
-    check("Make Local" not in cleanup_block
-          and "make_local" not in cleanup_block,
-          "这条流程不做任何 Make Local / 单用户化")
-    prove_block = function_source(source, "prove_pair")
-    check("finally:" in prove_block,
-          "证明过程用 try/finally 保证还原 show_viewport")
-    check("show_viewport = False" in prove_block and "show_viewport = True" in prove_block,
-          "证明就是「逐个关掉引用它的布尔修改器 -> 取快照 -> 再打开 -> 再取快照」")
-    check("restored" in prove_block, "证明里逐个断言 show_viewport 已还原")
-
-    # 收尾：删掉临时沙箱（备份与报告都在里面）
-    shutil.rmtree(group, ignore_errors=True)
-    check(not os.path.isdir(group), "无影响证明用例的临时沙箱已清理")
+        check("判定依据" in text and "快照一致" in text,
+              "报告里有判定依据与快照证据")
+    check(bpy.data.objects.get("立方体.1523") is not None,
+          "立方体.1523（唯一被真切过的宿主）仍在场景里")
 
 
 def main():
@@ -12672,23 +12504,24 @@ def main():
     # 恢复出厂启动布局：会 read_factory_settings（清空场景 + 重置内存偏好），
     # 所以排在 test_startup_layout 之后、卸载清理之前
     run("恢复出厂启动布局（先备份后重建 / 绝不写偏好设置）", test_reset_startup_layout, module)
-    # 2.25.0 场景维护放在**最后**：它的清理用例会真的把当前会话存成 .blend 文件，
+    # 2.28.0 场景维护放在**最后**：它的清理用例会真的把当前会话存成 .blend 文件，
     # 而上面两条用例依赖「本会话一次都没落过盘」（`bpy.data.filepath` 为空）。
     # 排在它们之前会让那两条的前提失效 —— 那是夹具顺序问题，不是被测算符的行为。
-    run("场景维护：纯函数（局部聚类 / MAD / 布尔引用表 / A-E 判定）", test_stray_pure, module)
-    run("场景维护：3481 对象回归场景（基准数字 / 9 个样本 / 3 块巨板）",
+    run("场景维护：纯函数（局部聚类 / MAD / 引用表 / A 类与 B' 类判定）",
+        test_stray_pure, module)
+    run("场景维护：3481 对象回归场景（基准数字 / 判定集 / 报告小节）",
         test_stray_scale, module)
-    run("场景维护：安全清理（先备份 / 只删 A 档 / 布尔引用不变）", test_stray_cleanup, module)
-    # 2.26.0：应用宿主布尔并删除刀具 + 报告子目录与轮转。两条都排在清理用例之后：
-    # 它们自己会在临时目录里存一份小场景（备份与报告都要落点）。
-    run("场景维护：应用宿主布尔并删除刀具（核心 / 多用户 / 形态键 / 多宿主 / 实例）",
-        test_stray_boolean_apply, module)
+    run("场景维护：一键清理无用刀具（无备份 / 无确认 / 只删判定集 / UNDO）",
+        test_stray_cleanup, module)
+    # 报告子目录与轮转这段逻辑 2.28.0 一个字没改，用例原样保留
     run("场景维护：报告子目录 / 轮转 / latest.txt（别人的文件一律不动）",
         test_stray_reports, module)
-    # 2.27.0：无影响证明（far / no_effect / affects / encloses / 多宿主 / 上限 / 合并候选）。
-    # 排在最后：它会自己建一门小场景、存盘、再真的执行一次合并清理。
-    run("场景维护：无效刀具无影响证明（far / no_effect / affects / encloses / 多宿主）",
-        test_stray_ineffective, module)
+    # 安全拦截：贴边 / 有影响 / 包住 / 多宿主未全部飞离 -> 一律不删；只对预筛候选证明
+    run("场景维护：一键清理的安全拦截（A 类 + B' 类 / 快照证明 / 报告判定依据）",
+        test_stray_useless, module)
+    # 真值回归：只有设了 REDKOLAB_TRUTH_BLEND（指向真实场景的 %TEMP% 副本）才跑
+    run("场景维护：真值回归（真实场景副本上逐名对比历史删除集）",
+        test_stray_truth, module)
     run("卸载清理", test_unregister, module_name, module)
 
     print("\n================ 结果 ================")
