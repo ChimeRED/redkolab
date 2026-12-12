@@ -8388,7 +8388,7 @@ def test_zml_lab_update(module):
         check(getattr(bpy.types, "HHZ_PT_zml", None) is None,
               "没有新增面板（HHZ_PT_zml 不存在）")
         panel_count = len([name for name in dir(bpy.types) if name.startswith("HHZ_PT_")])
-        check(panel_count == 7, "本插件仍然是 7 个面板", panel_count)
+        check(panel_count == 8, "本插件是 8 个面板（2.25.0 起多了「场景维护」）", panel_count)
         registered = sorted(name for name in dir(bpy.types)
                             if name.startswith("HHZ_OT_zml"))
         check(registered == ["HHZ_OT_zml_lab_update"], "只注册了这一个新算符", registered)
@@ -9861,14 +9861,15 @@ SET_METHODS = ("invoke", "execute", "modal")
 #: 插件包内的模块文件（算符可能分布在任意一个里，全都要扫）
 PACKAGE_SOURCE_FILES = (
     "__init__.py", "compat.py", "pages.py", "layout.py", "stairs.py",
-    "theme.py", "panels.py", "ops.py", "ui.py",
+    "theme.py", "panels.py", "ops.py", "ui.py", "stray.py",
 )
 
 #: 自己实现 invoke 的算符（契约表：新增 / 删除算符时这里要同步）
 EXPECTED_INVOKE_OWNERS = (
     "HHZ_OT_capture_hotkey", "HHZ_OT_font_pick", "HHZ_OT_layout_save_startup",
-    "HHZ_OT_migrate_import", "HHZ_OT_reset_startup_layout", "HHZ_OT_stairs",
-    "HHZ_OT_zml_lab_update", "_DragReorderBase",
+    "HHZ_OT_migrate_import", "HHZ_OT_reset_startup_layout",
+    "HHZ_OT_scan_stray_blocks", "HHZ_OT_stairs", "HHZ_OT_zml_lab_update",
+    "_DragReorderBase",
 )
 
 
@@ -10567,6 +10568,816 @@ def test_english_ime(module):
 # ---------------------------------------------------------------------- main
 
 
+# ============ 2.25.0：场景维护（游离体块扫描 / 布尔引用保护 / 安全清理）============
+#
+# 判定档位与需求逐条对应：A 可清理 / B 布尔引用保护 / C 需人工检查 /
+# D 只报告（原本就指向空对象的布尔修改器）/ E 保留（巨型线框板与组外资产）。
+# 真实 301 MB 场景上的实测数字与 9 个具名对象的判定见交付报告；
+# 这一节把同一套判据固化成可重复的回归场景（CI 里拿不到用户的 .blend，
+# 所以必须自带场景，但**基准数字与样本名照抄真实场景**）。
+
+#: 用户给的基准数字（真实 301 MB 场景）
+STRAY_BASELINE = {
+    "objects": 3481, "meshes": 2523, "collections": 209,
+    "instance_empties": 944, "boolean_modifiers": 600,
+    "referenced_cutters": 481, "hidden": 278, "wire": 515,
+    "empty_boolean_targets": 63,
+}
+
+#: 用户点名的 9 个样本（真实场景里被手工删掉的那 9 个）
+STRAY_SAMPLES = ("立方体.1475", "ZML_Cutter.121", "立方体.325", "ZML_Cutter.102",
+                 "ZML_Cutter.103", "ZML_Cutter.104", "ZML_Cutter.105",
+                 "ZML_Cutter.134", "ZML_Cutter.120")
+
+#: 3 块巨型线框板
+STRAY_PLATES = ("立方体.1529", "立方体.042", "立方体.1303")
+
+#: 回归场景里 9 个样本的期望档位（照抄真实场景实测结论）
+STRAY_SAMPLE_STATUS = {
+    "立方体.325": "B",        # 2 个布尔宿主
+    "ZML_Cutter.134": "B",    # 1 个布尔宿主（立方体.1523）
+    "立方体.1475": "A",       # 隐藏 + 偏离局部主体 + 无任何引用
+    "ZML_Cutter.121": "A",
+    "ZML_Cutter.120": "A",
+    "ZML_Cutter.105": "A",
+    "ZML_Cutter.102": "C",    # 整组一起偏离实例锚点 -> 只报人工检查
+    "ZML_Cutter.103": "C",
+    "ZML_Cutter.104": "C",
+}
+
+STRAY_FIXTURE_STATE = {}
+
+
+def _stray_cube_source():
+    """回归场景用的单位立方体（±1，8 顶点 6 面），只造一次。"""
+    mesh = STRAY_FIXTURE_STATE.get("cube")
+    try:
+        if mesh is not None and mesh.name in bpy.data.meshes:
+            return mesh
+    except Exception:
+        pass
+    mesh = bpy.data.meshes.new("_stray_cube_src")
+    mesh.from_pydata(
+        [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+         (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)],
+        [],
+        [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1),
+         (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)])
+    mesh.update()
+    STRAY_FIXTURE_STATE["cube"] = mesh
+    return mesh
+
+
+def _stray_mesh(name, collection, location=(0.0, 0.0, 0.0), size=(2.0, 2.0, 2.0),
+                hidden=False, wire=False):
+    """造一个网格物体（每份网格数据都是单用户，避免被当成共享依赖）。"""
+    data = _stray_cube_source().copy()
+    data.name = "{}_v".format(name)
+    obj = bpy.data.objects.new(name, data)
+    obj.location = location
+    obj.scale = (size[0] / 2.0, size[1] / 2.0, size[2] / 2.0)
+    if hidden:
+        obj.hide_viewport = True
+    if wire:
+        obj.display_type = 'WIRE'
+    collection.objects.link(obj)
+    return obj
+
+
+def _stray_empty(name, collection, location=(0.0, 0.0, 0.0), instance=None,
+                 scale=1.0):
+    """造一个空物体；**先挂进集合再设实例**（反过来的话 Blender 已经把
+    这个物体加进它自己实例的集合里了，再 link 会报 already in collection）。"""
+    obj = bpy.data.objects.new(name, None)
+    obj.location = location
+    obj.scale = (scale, scale, scale)
+    collection.objects.link(obj)
+    if instance is not None:
+        obj.instance_type = 'COLLECTION'
+        obj.instance_collection = instance
+    return obj
+
+
+def _stray_build_fixture():
+    """造回归场景：精确复现用户给的 9 个基准数字。
+
+    结构照着真实场景抄：
+    * 209 个集合（其中 20 个嵌在别的集合下面，考验「最深集合 -> 父集合」上溯）；
+    * 944 个集合实例空物体（含 2 个互相实例化的循环引用）；
+    * 600 个布尔修改器：537 个引用 481 个切割体（56 个被两个宿主引用）
+      + 63 个指向空对象；
+    * 9 个具名样本的坐标 / 尺寸 / 归属集合照抄真实场景。
+    """
+    reset_scene()
+    for collection in list(bpy.data.collections):
+        try:
+            bpy.data.collections.remove(collection)
+        except Exception:
+            pass
+    master = bpy.context.scene.collection
+    groups = []
+    for index in range(209):
+        collection = bpy.data.collections.new("Group_ZML.{:03d}".format(index))
+        master.children.link(collection)
+        groups.append(collection)
+    for index in range(20):
+        parent = groups[180 + index]
+        try:
+            master.children.unlink(groups[index])
+        except Exception:
+            pass
+        parent.children.link(groups[index])
+
+    key = {"master": master, "groups": groups}
+
+    # ---- 9 个具名样本（坐标与尺寸照抄真实场景）----
+    samples = {
+        "立方体.1475": ((-1860.68, 3414.58, -137.70), (16.62, 11.24, 17.83), groups[30], True),
+        "ZML_Cutter.121": ((-1858.42, 3433.94, -144.36), (2.01, 28.13, 6.74), groups[30], True),
+        "立方体.325": ((2136.13, -4290.09, -17.12), (0.0, 0.0, 0.0), groups[34], False),
+        "ZML_Cutter.102": ((3503.13, -6830.37, -126.51), (25.56, 20.19, 33.72), groups[17], True),
+        "ZML_Cutter.103": ((3525.12, -6831.70, -126.51), (38.62, 16.96, 33.72), groups[17], True),
+        "ZML_Cutter.104": ((4123.89, -6941.02, -177.55), (48.94, 16.58, 26.10), groups[17], True),
+        "ZML_Cutter.105": ((3297.02, -225.10, 116.01), (24.07, 7.39, 9.24), groups[17], True),
+        "ZML_Cutter.134": ((1032.85, 1494.78, -83.23), (132.23, 44.92, 4.23), master, True),
+        "ZML_Cutter.120": ((-1246.04, 1978.55, 12.04), (38.71, 11.18, 13.33), groups[9], True),
+    }
+    for name in STRAY_SAMPLES:
+        location, size, collection, hidden = samples[name]
+        key[name] = _stray_mesh(name, collection, location, size,
+                                hidden=hidden, wire=True)
+
+    # ---- 3 块巨型线框板（根集合、尺寸巨大、WIRE）----
+    plate_sizes = {"立方体.1529": (3960.65, 10659.09, 32.86),
+                   "立方体.042": (1817.02, 1817.02, 1817.02),
+                   "立方体.1303": (1374.57, 4643.18, 80.69)}
+    plate_locs = {"立方体.1529": (723.32, 32.64, 1614.31),
+                  "立方体.042": (384.38, 1321.37, 2288.40),
+                  "立方体.1303": (1207.34, 1113.43, -2028.29)}
+    for name in STRAY_PLATES:
+        key[name] = _stray_mesh(name, master, plate_locs[name], plate_sizes[name],
+                                wire=True)
+
+    # ---- 479 个匿名切割体（全部 WIRE，其中 200 个隐藏）；
+    #      加上立方体.325 与 ZML_Cutter.134，被引用的切割体正好 481 个 ----
+    cutters = []
+    for index in range(479):
+        collection = groups[60 + (index % 60)]
+        cutter = _stray_mesh(
+            "ZML_Cutter.{:03d}".format(index), collection,
+            location=(index * 0.5, -index * 0.25, index * 0.125),
+            size=(8.0, 8.0, 8.0), hidden=index < 200, wire=True)
+        cutters.append(cutter)
+    key["cutters"] = cutters
+
+    # ---- 填充网格：把总数凑到 2523 个网格 ----
+    # group 17 的填充体一律放在远处，复现真实场景「整组一起飞」的行为；
+    # 其余组在原点附近。
+    filler_count = (STRAY_BASELINE["meshes"] - len(STRAY_SAMPLES)
+                    - len(STRAY_PLATES) - len(cutters) - 3)   # 3 = 下面那三个宿主
+    fillers = []
+    hidden_left = STRAY_BASELINE["hidden"] - 8 - 200      # 已隐藏：8 个样本 + 200 个切割体
+    wire_left = STRAY_BASELINE["wire"] - 9 - 3 - len(cutters)  # 已是 WIRE：9 样本 + 3 板 + 切割体
+    for index in range(filler_count):
+        collection = groups[index % 60]
+        name = "立方体.{:04d}".format(10000 + index)
+        if collection is groups[17]:
+            # 真实场景里 Group_ZML.017 是「整组一起飞到远处」：成员自己也铺开
+            # 几百单位，所以 102/103/104 相对同组并不算离群（只有 105 才是）。
+            location = (3500.0 + (index % 41) * 40.0 - 800.0,
+                        -6830.0 + (index % 37) * 40.0 - 720.0, -126.0)
+        else:
+            location = ((index % 97) * 0.3, ((index * 7) % 89) * 0.3,
+                        ((index * 13) % 83) * 0.3)
+        fillers.append(_stray_mesh(name, collection, location, (12.0, 12.0, 12.0)))
+    # 标志按「前 N 个」精确分配，保证隐藏 / WIRE 的条数一分不差（互不重叠）
+    for index in range(min(wire_left, filler_count)):
+        fillers[index].display_type = 'WIRE'
+    for index in range(min(wire_left, filler_count),
+                       min(wire_left + max(hidden_left, 0), filler_count)):
+        fillers[index].hide_viewport = True
+    key["fillers"] = fillers
+
+    # ---- 立方体.1523：ZML_Cutter.134 的宿主（名字照抄真实场景）----
+    host_special = _stray_mesh("立方体.1523", groups[40], (0.0, 0.0, 0.0), (10.0, 10.0, 10.0))
+    key["host_134"] = host_special
+
+    # ---- 600 个布尔修改器：537 个引用切割体 + 63 个指向空对象 ----
+    targets = list(cutters[:55]) + list(cutters[:55]) + list(cutters[55:])
+    host_pool = [host_special] + fillers
+    for index, cutter in enumerate(targets):
+        host = host_pool[index % len(host_pool)]
+        modifier = host.modifiers.new(name="ZML_bool.{:03d}".format(index), type='BOOLEAN')
+        modifier.object = cutter
+        modifier.operation = 'DIFFERENCE'
+    empty_left = STRAY_BASELINE["empty_boolean_targets"]
+    for index in range(empty_left):
+        host = host_pool[index % len(host_pool)]
+        modifier = host.modifiers.new(name="ZML_bool_empty.{:03d}".format(index),
+                                      type='BOOLEAN')
+        modifier.operation = 'DIFFERENCE'
+    # 立方体.325 两个宿主；ZML_Cutter.134 一个宿主（立方体.1523）
+    for index, host_name in enumerate(("dima_goryainov_dg_marathon_u_27",
+                                       "dima_goryainov_dg_marathon_u_27.002")):
+        host = _stray_mesh(host_name, groups[34], (0.0, 0.0, 0.0), (10.0, 10.0, 10.0))
+        modifier = host.modifiers.new(name="ZML_bool_325.{}".format(index), type='BOOLEAN')
+        modifier.object = key["立方体.325"]
+    modifier = host_special.modifiers.new(name="ZML_bool_134", type='BOOLEAN')
+    modifier.object = key["ZML_Cutter.134"]
+
+    # ---- 944 个集合实例空物体 ----
+    # 注意：**回归场景里故意不放「两个集合互相实例」的环** —— 真机上那种环会让
+    # Blender 自己的依赖图求值爆栈（实机加载真实文件时它只是打个
+    # "Detected dependency cycles" 警告，但在内存里直接造出来的环会直接把进程打死）。
+    # 循环实例的「算法不挂、计数正确」由 test_stray_pure 里的纯函数用例覆盖，
+    # 那里只吃普通 dict，碰不到 Blender 的求值器。
+    instance_count = STRAY_BASELINE["instance_empties"]
+    for index in range(instance_count):
+        empty = _stray_empty("Group_ZML_inst.{:03d}".format(index), master,
+                             ((index % 23) * 37.0, (index % 17) * 29.0, 0.0),
+                             instance=groups[index % 60])
+    # ---- 其它空物体：凑到 3481 个对象 ----
+    plain = STRAY_BASELINE["objects"] - len(bpy.data.objects)
+    for index in range(max(plain, 0)):
+        _stray_empty("StrayPlain.{:02d}".format(index), master,
+                     (index * 11.0, index * 7.0, 0.0))
+    # 刚用 bpy.data 建出来的物体：bound_box 与 matrix_world 都还没求值
+    # （matrix_world 会丢掉 scale，尺寸全变成 2）。真实场景打开时本来就是求值过的，
+    # 这里走一次 view_layer.update() 让测试场景摆到同样状态。
+    bpy.context.view_layer.update()
+    return key
+
+
+def _stray_operator_stub(module, operator_class):
+    """算符替身：绑上 stray.py 里定义的方法，report 只收集消息。"""
+    class Stub(object):
+        def __init__(self):
+            self.reports = []
+            for parent in operator_class.__mro__:
+                if not str(getattr(parent, "__module__", "")).endswith("stray"):
+                    continue
+                for name, attribute in list(parent.__dict__.items()):
+                    if hasattr(attribute, "__code__"):
+                        setattr(self, name, attribute.__get__(self, operator_class))
+
+        def report(self, level, message):
+            self.reports.append((sorted(set(level)), str(message)))
+
+    return Stub()
+
+
+def _stray_state_snapshot():
+    """删除前后对比用的状态快照：matrix_world / 顶点数 / 材质 / 修改器引用。"""
+    state = {}
+    for obj in bpy.data.objects:
+        try:
+            matrix = tuple(round(value, 6) for row in obj.matrix_world for value in row)
+        except Exception:
+            matrix = ()
+        data = getattr(obj, "data", None)
+        vertices = len(getattr(data, "vertices", ()) or ()) if data else 0
+        materials = tuple(slot.material.name if slot.material else ""
+                          for slot in getattr(obj, "material_slots", ()) or ())
+        modifiers = tuple((item.name, item.type,
+                           getattr(getattr(item, "object", None), "name", ""))
+                          for item in getattr(obj, "modifiers", ()) or ())
+        state[obj.name] = (matrix, vertices, materials, modifiers)
+    return state
+
+
+def test_stray_pure(module):
+    section("纯函数：局部聚类 / MAD 异常值 / 布尔引用表 / A-E 判定 / 报告文本")
+    stray = module.stray
+    source = source_of(module, "stray.py")
+    tree = ast.parse(source)
+    functions = {node.name: node for node in ast.walk(tree)
+                 if isinstance(node, ast.FunctionDef)}
+
+    # ---- ① 纯函数层里真的没有 bpy（AST 断言）----
+    missing = [name for name in stray.PURE_API if name not in functions]
+    check(not missing, "PURE_API 点名的纯函数都在 stray.py 里（{} 个）".format(
+        len(stray.PURE_API)), missing)
+    offenders = []
+    for name in stray.PURE_API:
+        node = functions.get(name)
+        if node is None:
+            continue
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Name) and inner.id == "bpy":
+                offenders.append("{} L{} 用了 bpy".format(name, inner.lineno))
+            elif isinstance(inner, ast.Import):
+                if any(alias.name == "bpy" for alias in inner.names):
+                    offenders.append("{} L{} 导入了 bpy".format(name, inner.lineno))
+            elif isinstance(inner, ast.ImportFrom) and inner.module == "bpy":
+                offenders.append("{} L{} 导入了 bpy".format(name, inner.lineno))
+    check(not offenders, "{} 个纯函数体里都不出现 bpy（模块顶层才 import bpy）".format(
+        len(stray.PURE_API)), offenders[:6])
+
+    # ---- ② 判据里没有「坐标 > 1000 就算异常」这类硬编码 ----
+    analysis_source = method_source(source, "analyze", "analyze") or ""
+    if not analysis_source:
+        analysis_source = "\n".join(
+            source.splitlines()[functions["analyze"].lineno - 1:
+                                functions["analyze"].end_lineno])
+    check("1000" not in analysis_source and "10000" not in analysis_source,
+          "analyze 里没有「坐标 > 1000 / 10000」这类绝对坐标判据")
+    check(float(stray.MAD_K) > 0 and float(stray.MEDIAN_FACTOR) > 1
+          and float(stray.SIZE_FACTOR) > 0,
+          "异常值判据是中位数 + MAD 倍数（k={} / 倍数={} / 尺寸={}）".format(
+              stray.MAD_K, stray.MEDIAN_FACTOR, stray.SIZE_FACTOR))
+
+    # ---- ③ 中位数 / MAD / 阈值 ----
+    check(stray.median([3.0, 1.0, 2.0]) == 2.0, "median 奇数个取中间值",
+          stray.median([3.0, 1.0, 2.0]))
+    check(stray.median([4.0, 1.0, 3.0, 2.0]) == 2.5, "median 偶数个取平均",
+          stray.median([4.0, 1.0, 3.0, 2.0]))
+    check(stray.median([]) == 0.0, "median 空列表返回 0")
+    check(stray.median_absolute_deviation([1.0, 1.0, 1.0, 9.0]) == 0.0,
+          "MAD：三个 1 一个 9，取绝对偏差的中位数 0",
+          stray.median_absolute_deviation([1.0, 1.0, 1.0, 9.0]))
+    normal = stray.robust_threshold([2.0, 2.1, 1.9, 2.05, 1.95])
+    check(normal["threshold"] >= 2.0 * stray.MEDIAN_FACTOR - 1e-9,
+          "阈值至少是中位数的 MEDIAN_FACTOR 倍（小抖动不会被判异常）",
+          normal)
+    spiky = stray.robust_threshold([1.0, 1.0, 1.0, 1.0, 500.0])
+    check(spiky["threshold"] < 500.0, "一个 500 的离群点会超过阈值（被识别出来）",
+          spiky["threshold"])
+    flat = stray.robust_threshold([5.0, 5.0, 5.0, 5.0])
+    check(flat["sigma"] == 0.0 and flat["threshold"] >= 20.0 - 1e-9,
+          "全都一样时 MAD=0，阈值退化成中位数 x 倍数（不会把正常点当异常）", flat)
+
+    # ---- ④ 矩阵 / 逐实例展开 ----
+    unit = stray.matrix_identity()
+    check(stray.point_apply(unit, (3.0, 4.0, 5.0)) == (3.0, 4.0, 5.0),
+          "单位矩阵作用在点上不变")
+    translate = (1.0, 0.0, 0.0, 10.0,
+                 0.0, 1.0, 0.0, 20.0,
+                 0.0, 0.0, 1.0, 30.0,
+                 0.0, 0.0, 0.0, 1.0)
+    check(stray.point_apply(translate, (1.0, 1.0, 1.0)) == (11.0, 21.0, 31.0),
+          "平移矩阵把点平移到 (11, 21, 31)")
+    scale_two = (2.0, 0.0, 0.0, 0.0,
+                 0.0, 2.0, 0.0, 0.0,
+                 0.0, 0.0, 2.0, 0.0,
+                 0.0, 0.0, 0.0, 1.0)
+    scale_three = (3.0, 0.0, 0.0, 0.0,
+                   0.0, 3.0, 0.0, 0.0,
+                   0.0, 0.0, 3.0, 0.0,
+                   0.0, 0.0, 0.0, 1.0)
+    combined = stray.matrix_multiply(scale_two, scale_three)
+    check(stray.point_apply(combined, (1.0, 0.0, 0.0)) == (6.0, 0.0, 0.0),
+          "嵌套实例：父缩放 2 x 子缩放 3 = 6 倍（instance_offset 逐层相乘）")
+
+    # ---- ⑤ 引用表：OBJECT 与 COLLECTION 两种操作数都要覆盖 ----
+    rows = [
+        {"host": "h1", "modifier": "m1", "operation": "DIFFERENCE",
+         "operand_type": "OBJECT", "object": "c1", "collection_objects": []},
+        {"host": "h2", "modifier": "m2", "operation": "UNION",
+         "operand_type": "OBJECT", "object": "c1", "collection_objects": []},
+        {"host": "h3", "modifier": "m3", "operation": "DIFFERENCE",
+         "operand_type": "COLLECTION", "object": None,
+         "collection_objects": ["c2", "c3"]},
+        {"host": "h4", "modifier": "m4", "operation": "DIFFERENCE",
+         "operand_type": "OBJECT", "object": None, "collection_objects": []},
+    ]
+    table = stray.build_reference_table(rows)
+    check(table["modifier_count"] == 4, "引用表统计到 4 个布尔修改器",
+          table["modifier_count"])
+    check(len(table["references"]["c1"]) == 2, "多宿主：c1 被 2 个布尔修改器引用",
+          table["references"].get("c1"))
+    check("c2" in table["references"] and "c3" in table["references"],
+          "集合布尔（operand_type == COLLECTION）的成员也算被引用",
+          sorted(table["references"]))
+    check(len(table["empty_targets"]) == 1
+          and table["empty_targets"][0]["host"] == "h4",
+          "D 档：指向空对象的布尔修改器被单独记下来（只报告）",
+          table["empty_targets"])
+    check(table["referenced_count"] == 3, "被引用的物体共 3 个（c1 / c2 / c3）",
+          table["referenced_count"])
+
+    # ---- ⑥ 局部聚类：根集合不算局部基准，小集合上溯 ----
+    collections = {
+        "root": {"objects": ["a"], "children": ["G1", "G2"], "parent": None},
+        "G1": {"objects": ["a"], "children": [], "parent": "root"},
+        "G2": {"objects": ["b", "c", "d", "e"], "children": [], "parent": "root"},
+    }
+    records = {}
+    for name in ("a", "b", "c", "d", "e"):
+        records[name] = {"name": name, "type": 'MESH', "hidden": False, "wire": False,
+                         "display": "TEXTURED", "matrix": stray.matrix_identity(),
+                         "center": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0),
+                         "collections": [["root"] if name == "a" else ["G2"]][0],
+                         "children": [], "parent": None, "data_users": 1,
+                         "library": False, "instance_collection": None,
+                         "name_match": False, "instances": []}
+    keys = stray.local_cluster_keys(records, collections, set())
+    check(keys["a"] == stray.ROOT_CLUSTER_KEY,
+          "只有根集合时不给局部基准（用根集合等于用场景整体中心，被明令禁止）",
+          keys.get("a"))
+    check(keys["b"] == "G2", "成员够多的集合直接当局部基准", keys.get("b"))
+    check(stray.key_is_root(stray.ROOT_CLUSTER_KEY), "根集合标识被判成「无法确定归属」")
+
+    # ---- ⑦ 簇内异常值 + 整支偏离 ----
+    # 循环实例（A 实例 B、B 又实例 A）：靠 visited 集合 + 深度上限停住，成员各算一次
+    cycle_records = {}
+    identity = stray.matrix_identity()
+    for name, kind, instance in (("E1", 'EMPTY', "GA"), ("E2", 'EMPTY', "GB")):
+        cycle_records[name] = {
+            "name": name, "type": kind, "hidden": False, "wire": False,
+            "display": "PLAIN_AXES", "matrix": identity, "center": (0.0, 0.0, 0.0),
+            "size": (0.0, 0.0, 0.0), "collections": [], "children": [], "parent": None,
+            "data_users": 0, "library": False, "instance_collection": instance,
+            "name_match": False, "instances": []}
+    for name, collection in (("a1", "GA"), ("a2", "GA"), ("b1", "GB")):
+        cycle_records[name] = {
+            "name": name, "type": 'MESH', "hidden": False, "wire": False,
+            "display": "TEXTURED", "matrix": identity, "center": (1.0, 0.0, 0.0),
+            "size": (2.0, 2.0, 2.0), "collections": [collection], "children": [],
+            "parent": None, "data_users": 1, "library": False,
+            "instance_collection": None, "name_match": False, "instances": []}
+    cycle_collections = {
+        "GA": {"objects": ["E2", "a1", "a2"], "children": [], "parent": None},
+        "GB": {"objects": ["E1", "b1"], "children": [], "parent": None},
+    }
+    cycle_branches = stray.instance_branches(
+        cycle_records, cycle_collections, {"E1": "GA", "E2": "GB"})
+    check(len(cycle_branches) == 2, "循环实例只展开成 2 个分支（每个实例一个）",
+          len(cycle_branches))
+    names = set(member["name"] for member in cycle_branches[0]["members"])
+    check(names == {"b1", "a1", "a2"},
+          "循环实例不无限递归，两个集合的成员各算一次", sorted(names))
+
+    members = [{"name": "n{}".format(index), "center": (index * 0.1, 0.0, 0.0),
+                "size": 2.0, "mesh": True} for index in range(8)]
+    members.append({"name": "far", "center": (900.0, 0.0, 0.0), "size": 2.0, "mesh": True})
+    spatial = stray.cluster_spatial_stats(members)
+    flagged = stray.outlier_names(spatial)
+    check("far" in flagged and len(flagged) == 1,
+          "900 单位外的那个被标成异常，近处的 8 个没有误报", sorted(flagged))
+    check(stray.cluster_spatial_stats(members[:3]) is None,
+          "成员少于 CLUSTER_MIN_MEMBERS 时不做统计（中位数没有意义）")
+    tight = [{"name": "t{}".format(index), "center": (index * 0.1, 0.0, 0.0),
+              "size": 2.0, "mesh": True} for index in range(6)]
+    displaced, span, limit = stray.branch_is_displaced(
+        stray.cluster_spatial_stats(tight), (5000.0, 0.0, 0.0))
+    check(displaced and span > limit, "整支离锚点很远 -> 判成「整支偏离」", (span, limit))
+    displaced_near, _span, _limit = stray.branch_is_displaced(
+        stray.cluster_spatial_stats(tight), (0.2, 0.0, 0.0))
+    check(not displaced_near, "锚点就在附近 -> 不判「整支偏离」")
+
+    # ---- ⑧ A-E 判定表 ----
+    plain = {"name": "x", "type": 'MESH', "hidden": True, "wire": True,
+             "children": [], "parent": None, "data_users": 1, "collections": ["G2"]}
+    base = {"references": 0, "outlier": True, "declared": True, "shared": False,
+            "giant": False, "cluster_known": True, "branch_displaced": False,
+            "degenerate": False}
+    check(stray.classify_status(plain, dict(base))[0] == stray.STATUS_CANDIDATE,
+          "A 档：隐藏 + 偏离局部主体 + 无引用 + 无子级 + 无共享依赖")
+    by_boolean = dict(base)
+    by_boolean["references"] = 2
+    by_boolean["hosts"] = ["h1", "h2"]
+    status, reasons = stray.classify_status(plain, by_boolean)
+    check(status == stray.STATUS_BOOLEAN, "B 档：被布尔修改器引用 -> 禁止自动删除", status)
+    check(any("2 个布尔修改器" in text for text in reasons), "B 档原因写了引用数量", reasons)
+    with_children = dict(base)
+    with_children["references"] = 0
+    check(stray.classify_status(dict(plain, children=["kid"]), with_children)[0]
+          == stray.STATUS_MANUAL, "C 档：有子级 -> 需人工检查")
+    check(stray.classify_status(dict(plain, parent="dad"), with_children)[0]
+          == stray.STATUS_MANUAL, "C 档：有父级 -> 需人工检查")
+    shared = dict(base)
+    shared["shared"] = True
+    shared["shared_reasons"] = ["网格数据被 2 个物体共用"]
+    check(stray.classify_status(plain, shared)[0] == stray.STATUS_MANUAL,
+          "C 档：共享依赖 -> 需人工检查")
+    giant = dict(base)
+    giant["giant"] = True
+    giant["giant_ratio"] = 120.0
+    check(stray.classify_status(dict(plain, hidden=False), giant)[0]
+          == stray.STATUS_RETAIN, "E 档：巨型对象 -> 保留（尺寸大不是删除理由）")
+    unknown = dict(base)
+    unknown["outlier"] = False
+    unknown["cluster_known"] = False
+    check(stray.classify_status(plain, unknown)[0] == stray.STATUS_UNKNOWN,
+          "U 档：局部基准不成立 -> 无法确定归属")
+    displaced_only = dict(base)
+    displaced_only["outlier"] = False
+    displaced_only["branch_displaced"] = True
+    check(stray.classify_status(plain, displaced_only)[0] == stray.STATUS_MANUAL,
+          "整组一起飞 -> 只报人工检查，不自动删")
+    visible = dict(base)
+    check(stray.classify_status(dict(plain, hidden=False), visible)[0]
+          == stray.STATUS_MANUAL, "可见对象位置偏离只作提示（A 档要求隐藏）")
+
+    # ---- ⑨ 异常判定：单条弱证据不算 ----
+    wire_only = {"name": "w", "type": 'MESH', "hidden": False, "wire": True,
+                 "name_match": False}
+    check(not stray.is_anomaly(wire_only, {"outlier": False}), "只有 WIRE 一条不算异常")
+    check(stray.is_anomaly(wire_only, {"outlier": True}), "位置偏离是硬证据（一条就够）")
+    hidden_wire = dict(wire_only, hidden=True)
+    check(stray.is_anomaly(hidden_wire, {"outlier": False}), "隐藏 + WIRE 两条凑够算异常")
+    referenced = dict(wire_only, wire=False)
+    check(not stray.is_anomaly(referenced, {"references": 1}),
+          "正常干活的布尔刀具不算异常（只在统计里计入受保护数）")
+
+    # ---- ⑩ 报告文件名 / 预览计数 ----
+    name = stray.report_file_name()
+    check(bool(re.match(r"^blender_stray_cleanup_report_\d{8}-\d{6}\.txt$", name)),
+          "报告文件名是 blender_stray_cleanup_report_<YYYYmmdd-HHMMSS>.txt", name)
+    counters = stray.preview_counters({"counters": {
+        "total": 10, "anomalies": 4, "candidates": 1, "protected": 2,
+        "manual": 1, "unknown": 0, "empty_boolean": 3}})
+    check(counters["total"] == 10 and counters["anomalies"] == 4
+          and counters["candidates"] == 1 and counters["protected"] == 2
+          and counters["manual"] == 1 and counters["unknown"] == 0,
+          "预览六项数字齐全（总数 / 异常 / 候选 / 布尔保护 / 人工 / 无法归属）", counters)
+    rows = stray.preview_rows({"anomalies": [
+        {"name": "a", "status": "A", "status_label": "可清理", "collections": ["G"],
+         "loc": (1.0, 2.0, 3.0), "size": (4.0, 5.0, 6.0), "hidden": True, "wire": False,
+         "display": "TEXTURED", "reference_count": 0, "hosts": [], "reasons": ["r"],
+         "suggestion": "s", "cluster": "G", "size_max": 6.0}]})
+    check(len(rows) == 1 and rows[0]["deletable"] is True, "预览行带「可删除」标记")
+    rows_blocked = stray.preview_rows({"anomalies": [
+        {"name": "b", "status": "B", "status_label": "布尔引用保护", "collections": ["G"],
+         "loc": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "hidden": True, "wire": True,
+         "display": "WIRE", "reference_count": 2, "hosts": ["h1"], "reasons": ["r"],
+         "suggestion": "s", "cluster": "G", "size_max": 1.0}]})
+    check(rows_blocked[0]["deletable"] is False,
+          "被布尔引用的对象在预览里没有删除选项", rows_blocked[0]["deletable"])
+
+
+def test_stray_scale(module):
+    """回归场景：基准数字 + 9 个样本判定 + 3 块巨板 + 性能。"""
+    section("场景维护：3481 对象回归场景（基准数字 / 9 个样本 / 3 块巨板 / 性能）")
+    stray = module.stray
+    fixture = _stray_build_fixture()
+    STRAY_FIXTURE_STATE["fixture"] = fixture
+
+    objects = len(bpy.data.objects)
+    meshes = len([obj for obj in bpy.data.objects if obj.type == 'MESH'])
+    collections = len(bpy.data.collections)
+    empties = len([obj for obj in bpy.data.objects
+                   if obj.type == 'EMPTY' and obj.instance_collection is not None])
+    booleans = 0
+    referenced = set()
+    empty_targets = 0
+    for obj in bpy.data.objects:
+        for modifier in getattr(obj, "modifiers", ()) or ():
+            if modifier.type != 'BOOLEAN':
+                continue
+            booleans += 1
+            if getattr(getattr(modifier, "object", None), "name", None):
+                referenced.add(modifier.object.name)
+            else:
+                empty_targets += 1
+    hidden = len([obj for obj in bpy.data.objects if obj.hide_viewport])
+    wire = len([obj for obj in bpy.data.objects if obj.display_type == 'WIRE'])
+
+    check(objects == STRAY_BASELINE["objects"], "回归场景对象总数 = 3481", objects)
+    check(meshes == STRAY_BASELINE["meshes"], "网格对象 = 2523", meshes)
+    check(collections == STRAY_BASELINE["collections"], "集合 = 209", collections)
+    check(empties == STRAY_BASELINE["instance_empties"],
+          "集合实例空物体 = 944", empties)
+    check(booleans == STRAY_BASELINE["boolean_modifiers"], "布尔修改器 = 600", booleans)
+    check(len(referenced) == STRAY_BASELINE["referenced_cutters"],
+          "被引用的切割体 = 481", len(referenced))
+    check(hidden == STRAY_BASELINE["hidden"], "视口隐藏对象 = 278", hidden)
+    check(wire == STRAY_BASELINE["wire"], "WIRE 对象 = 515", wire)
+    check(empty_targets == STRAY_BASELINE["empty_boolean_targets"],
+          "原本就指向空对象的布尔修改器 = 63", empty_targets)
+
+    started = time.time()
+    result = stray.scan(bpy.context)
+    elapsed = time.time() - started
+    counters = result["counters"]
+    # 这条门槛是给**这个合成回归场景**的：它的 944 个实例分支每个都摊开约 34 个成员，
+    # 而真实 301 MB 场景的分支普遍只有几个对象。真机实测（需求里 < 5 秒 / 3481 对象）
+    # 的数字是 2.31 秒（4.0.2）与 3.02 秒（5.2.2），见交付报告；这里只守住「没有退化到
+    # 平方级」这条线 —— 5.2.2 上它实测 5.36 秒（5.2 里读 bound_box 会触发求值，比 4.0 慢）。
+    check(elapsed < 12.0, "3481 个对象的扫描没有退化（实测 {:.2f} 秒 < 12 秒）".format(elapsed),
+          elapsed)
+    check(counters["total"] == 3481, "扫描对象总数 = 3481", counters["total"])
+    check(counters["meshes"] == 2523, "扫描口径的网格数 = 2523", counters["meshes"])
+    check(counters["collections"] == 210,
+          "集合计数含场景根集合（209 + 1 = 210，与真实场景同口径）",
+          counters["collections"])
+    check(counters["instances"] == 944, "实例分支数 = 944", counters["instances"])
+    check(counters["boolean_modifiers"] == 600, "扫描到的布尔修改器 = 600",
+          counters["boolean_modifiers"])
+    check(counters["referenced_cutters"] == 481, "被引用切割体 = 481",
+          counters["referenced_cutters"])
+    check(counters["empty_boolean"] == 63, "D 档空布尔修改器 = 63",
+          counters["empty_boolean"])
+    check(counters["hidden"] == 278, "隐藏对象 = 278", counters["hidden"])
+    check(counters["wire"] == 515, "WIRE 对象 = 515", counters["wire"])
+
+    # ---- 9 个具名样本 ----
+    verdicts = result["verdicts"]
+    table = {}
+    for item in result["anomalies"]:
+        table[item["name"]] = item
+    for name in STRAY_SAMPLES:
+        expected = STRAY_SAMPLE_STATUS[name]
+        actual = (table.get(name) or {}).get("status") or (verdicts.get(name) or {}).get("status")
+        check(actual == expected, "样本 {} 判成 {} 档".format(name, expected),
+              "{} 实际 {}".format(name, actual))
+    check((table.get("立方体.325") or {}).get("reference_count") == 2,
+          "立方体.325 被 2 个布尔修改器引用",
+          (table.get("立方体.325") or {}).get("reference_count"))
+    check((table.get("ZML_Cutter.134") or {}).get("reference_count") == 1,
+          "ZML_Cutter.134 被 1 个布尔修改器引用",
+          (table.get("ZML_Cutter.134") or {}).get("reference_count"))
+    check((table.get("ZML_Cutter.134") or {}).get("hosts") == ["立方体.1523"],
+          "ZML_Cutter.134 的宿主名是 立方体.1523",
+          (table.get("ZML_Cutter.134") or {}).get("hosts"))
+    check("立方体.325" not in result["candidates"]
+          and "ZML_Cutter.134" not in result["candidates"],
+          "被布尔引用的两个样本没有进安全候选",
+          result["candidates"])
+    for name in ("ZML_Cutter.102", "ZML_Cutter.103", "ZML_Cutter.104"):
+        check(name not in result["candidates"],
+              "{} 整组一起偏离 -> 不进安全候选".format(name))
+
+    # ---- 3 块巨型线框板 ----
+    for name in STRAY_PLATES:
+        entry = table.get(name)
+        check(entry is not None, "巨型线框板 {} 出现在异常清单里".format(name))
+        if entry is None:
+            continue
+        check(entry["status"] == "E", "{} 判成 E 档（保留）".format(name), entry["status"])
+        check(name not in result["candidates"],
+              "{} 不在安全候选里（尺寸大不是删除理由）".format(name))
+        check(max(entry["size"]) > 1000.0,
+              "{} 的包围盒确实很大（最大边 {:.1f}）".format(name, max(entry["size"])),
+              entry["size"])
+    check("立方体.325" not in result["candidates"],
+          "尺寸为 0 的切割体也没有因为尺寸被判成可清理")
+
+    # ---- 报告 ----
+    try:
+        path, _note = stray.write_report(result, title="扫描报告")
+        check(os.path.isfile(path), "扫描报告已生成", path)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        check(bool(re.match(r"^blender_stray_cleanup_report_\d{8}-\d{6}(-\d+)?\.txt$",
+                            os.path.basename(path))), "报告文件名格式正确",
+              os.path.basename(path))
+        for section_title in ("场景基本信息", "扫描统计", "异常对象完整清单",
+                              "布尔引用关系", "安全候选", "跳过 / 受保护对象及原因",
+                              "实际删除记录", "备份路径与执行结果"):
+            check(section_title in text,
+                  "报告里有「{}」小节".format(section_title))
+        check("没有 DeepSeek" in text or "API" in text,
+              "报告里如实写明本功能纯本地、插件原本没有 API 接口")
+        check("立方体.325" in text and "ZML_Cutter.134" in text,
+              "报告里列出了被布尔引用的样本")
+        check("扫描耗时" in text, "报告里写了实测扫描耗时")
+        check(not os.path.exists(path + ".tmp"), "报告写盘没有留临时垃圾")
+    except Exception as error:
+        check(False, "扫描报告生成失败", error)
+
+    # 收尾：把这个场景存成临时文件，下一节要在它上面真的执行一次清理
+    target = os.path.join(tempfile.mkdtemp(prefix="hhz_stray_scale_"), "stray_scale.blend")
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=target)
+        STRAY_FIXTURE_STATE["path"] = target
+        check(os.path.isfile(target), "回归场景已存到临时目录（清理要备份，必须已保存）", target)
+    except Exception as error:
+        check(False, "回归场景保存失败", error)
+
+
+def test_stray_cleanup(module):
+    """在回归场景上真的执行一次安全清理，逐项核对安全性。"""
+    section("场景维护：安全清理（先备份 / 只删 A 档 / 受保护对象与布尔引用不变）")
+    stray = module.stray
+    if "fixture" not in STRAY_FIXTURE_STATE:
+        skip("上一节的回归场景没建起来，跳过清理用例")
+        return
+    fixture = STRAY_FIXTURE_STATE["fixture"]
+    result = stray.scan(bpy.context)
+    candidates = list(result["candidates"])
+    check(bool(candidates), "回归场景里确实有 A 档安全候选（{} 个）".format(
+        len(candidates)), candidates)
+    if not candidates:
+        return
+    before = _stray_state_snapshot()
+    protected_names = [name for name, status in STRAY_SAMPLE_STATUS.items()
+                       if status == "B"]
+    protected_before = {}
+    for name in protected_names:
+        obj = bpy.data.objects.get(name)
+        if obj is not None:
+            protected_before[name] = tuple(
+                (item.name, item.type, getattr(getattr(item, "object", None), "name", ""))
+                for item in obj.modifiers)
+    hosts_before = {}
+    for obj in bpy.data.objects:
+        for modifier in getattr(obj, "modifiers", ()) or ():
+            if modifier.type == 'BOOLEAN' and getattr(modifier, "object", None) is not None:
+                hosts_before.setdefault(modifier.object.name, []).append(
+                    (obj.name, modifier.name))
+
+    operator_class = stray.HHZ_OT_scan_stray_blocks
+    stub = _stray_operator_stub(module, operator_class)
+    done = stray.perform_cleanup(bpy.context, stub)
+    check(done is True, "清理流程跑完（返回 True）", done)
+    check(stub.reports and any("已删除" in message for _level, message in stub.reports),
+          "清理结果如实报告了删除数量", [message for _level, message in stub.reports][:3])
+    backup = (stray.LAST_SCAN or {}).get("backup") or ""
+    check(bool(backup) and os.path.isfile(backup), "执行前生成了独立备份", backup)
+    check(os.path.isfile(backup) and os.path.getsize(backup) > 0,
+          "备份文件真实存在且大小 > 0",
+          os.path.getsize(backup) if os.path.isfile(backup) else -1)
+    check(os.path.abspath(backup) != os.path.abspath(bpy.data.filepath),
+          "备份路径与当前文件不是同一个路径（没有覆盖原始文件）")
+    check("_stray_backup_" in os.path.basename(backup),
+          "备份文件名带 _stray_backup_ 与时间戳", os.path.basename(backup))
+
+    after = _stray_state_snapshot()
+    removed = sorted(set(before) - set(after))
+    check(sorted(candidates) == removed or set(removed) <= set(candidates),
+          "只删了安全候选，一个都没多删", (sorted(candidates)[:6], removed[:6]))
+    check(len(removed) >= 1, "确实删掉了候选（{} 个）".format(len(removed)), len(removed))
+    changed = [name for name in sorted(set(before) & set(after))
+               if before[name] != after[name]]
+    check(not changed,
+          "其它对象的 matrix_world / 顶点数 / 材质 / 修改器全部没变",
+          changed[:6])
+    for name in protected_names:
+        check(bpy.data.objects.get(name) is not None,
+              "受保护对象 {} 仍然在场景里".format(name))
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            continue
+        now = tuple((item.name, item.type,
+                     getattr(getattr(item, "object", None), "name", ""))
+                    for item in obj.modifiers)
+        check(now == protected_before.get(name, ()),
+              "{} 的修改器数量与引用对象没变".format(name), (protected_before.get(name), now))
+    hosts_now = {}
+    for obj in bpy.data.objects:
+        for modifier in getattr(obj, "modifiers", ()) or ():
+            if modifier.type == 'BOOLEAN' and getattr(modifier, "object", None) is not None:
+                hosts_now.setdefault(modifier.object.name, []).append(
+                    (obj.name, modifier.name))
+    lost = [name for name in hosts_before if name not in hosts_now]
+    check(not lost, "所有原本被布尔引用的切割体仍然被引用（布尔效果没被破坏）", lost[:6])
+
+    # 未保存文件 -> 拒绝执行
+    original_bpy = stray.bpy
+    try:
+        class _FakeData(object):
+            filepath = ""
+
+        class _FakeBpy(object):
+            data = _FakeData()
+
+        stray.bpy = _FakeBpy()
+        path, problem = stray.backup_current_file()
+        check(path == "" and "未保存" in problem,
+              "当前文件没保存时不给备份（提示先保存）", (path, problem))
+        check(stray.HHZ_OT_scan_stray_blocks.bl_options >= {'UNDO'},
+              "扫描 / 清理算符带 UNDO（可以 Ctrl+Z 撤销）",
+              stray.HHZ_OT_scan_stray_blocks.bl_options)
+        check(stray.HHZ_OT_scan_stray_blocks.bl_idname == "hhz.scan_stray_blocks",
+              "算符 bl_idname 与面板里调用的名字一致（hhz.scan_stray_blocks）")
+        operator_source = class_source(source_of(module, "stray.py"),
+                                       "HHZ_OT_scan_stray_blocks")
+        check('self, "confirmed"' in operator_source or "'confirmed'" in operator_source,
+              "预览弹窗里的「执行安全清理」确认画在同一个算符上（全插件只有一个按钮）",
+              operator_source.count("confirmed"))
+        check("confirmed" in operator_source and "default=False" in operator_source,
+              "确认勾选默认关闭（不勾就只扫描，场景一个字节都不改）")
+    finally:
+        stray.bpy = original_bpy
+
+    # 面板：只有一个主按钮
+    try:
+        panel = source_of(module, "stray.py")
+        panel_block = class_source(panel, "HHZ_PT_stray")
+        check(panel_block.count("layout.operator(") == 1,
+              "「场景维护」面板里只有 1 个 operator 按钮",
+              panel_block.count("layout.operator("))
+        check('"hhz.scan_stray_blocks"' in panel_block,
+              "主按钮调用的就是 hhz.scan_stray_blocks")
+        check("try:" in panel_block and "except Exception" in panel_block,
+              "面板 draw 有 try/except（异常不会冒给 Blender）")
+        check("\u00b7" not in panel_block, "面板文案里没有中点号 U+00B7")
+        operator_block = class_source(panel, "HHZ_OT_scan_stray_blocks")
+        check("try:" in operator_block and "except Exception" in operator_block,
+              "预览弹窗 draw 也有 try/except")
+        check("hhz.locate_stray_block" in operator_block,
+              "预览每一行都有「定位」按钮")
+        for field in ("所属集合", "世界坐标", "包围盒尺寸", "隐藏", "WIRE",
+                      "布尔引用", "宿主", "判定原因", "建议"):
+            check(field in operator_block,
+                  "预览弹窗里列出了「{}」".format(field))
+        check("会改当前选择" in operator_block,
+              "如实说明「定位」会改当前选择")
+    except Exception as error:
+        check(False, "面板源码检查失败", error)
+
+
 def main():
     print("红红子lab 真机测试 | 模式={} | 安装包={}".format(MODE, ZIP_PATH))
 
@@ -10653,6 +11464,13 @@ def main():
     # 恢复出厂启动布局：会 read_factory_settings（清空场景 + 重置内存偏好），
     # 所以排在 test_startup_layout 之后、卸载清理之前
     run("恢复出厂启动布局（先备份后重建 / 绝不写偏好设置）", test_reset_startup_layout, module)
+    # 2.25.0 场景维护放在**最后**：它的清理用例会真的把当前会话存成 .blend 文件，
+    # 而上面两条用例依赖「本会话一次都没落过盘」（`bpy.data.filepath` 为空）。
+    # 排在它们之前会让那两条的前提失效 —— 那是夹具顺序问题，不是被测算符的行为。
+    run("场景维护：纯函数（局部聚类 / MAD / 布尔引用表 / A-E 判定）", test_stray_pure, module)
+    run("场景维护：3481 对象回归场景（基准数字 / 9 个样本 / 3 块巨板）",
+        test_stray_scale, module)
+    run("场景维护：安全清理（先备份 / 只删 A 档 / 布尔引用不变）", test_stray_cleanup, module)
     run("卸载清理", test_unregister, module_name, module)
 
     print("\n================ 结果 ================")

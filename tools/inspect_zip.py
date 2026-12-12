@@ -37,6 +37,35 @@ EXPECTED_ENTRIES = {
     "{}/ui.py".format(PACKAGE_NAME),
 }
 
+#: 某个版本之后才新增的模块文件：{起始版本: {包内相对路径, ...}}。
+#: 老版本的包当然没有这些文件 —— 用版本号区分，才不会让「翻旧包」假失败
+#: （release.ps1 会把 dist/ 里所有历史 zip 一起过一遍自检）。
+ENTRIES_SINCE = {
+    (2, 25, 0): {"{}/stray.py".format(PACKAGE_NAME)},      # 2.25.0 场景维护
+}
+
+
+def version_tuple(text):
+    """``"2.25.0"`` -> ``(2, 25, 0)``（解析不了就给空元组）。"""
+    parts = []
+    for chunk in str(text or "").split("."):
+        try:
+            parts.append(int(chunk))
+        except ValueError:
+            return ()
+    return tuple(parts)
+
+
+def expected_entries(version_text):
+    """按包的版本号算出「这个版本的包该有哪些文件」。"""
+    entries = set(EXPECTED_ENTRIES)
+    current = version_tuple(version_text)
+    for since, files in ENTRIES_SINCE.items():
+        if not current or current >= since:
+            entries |= files
+    return entries
+
+
 def find_assign_style_properties(source):
     """找出赋值式 bpy.props 属性（4.0+ 上根本不生成 RNA 属性）。
 
@@ -116,9 +145,17 @@ def inspect(path):
 
     print("检查 {}（{} 项）".format(os.path.basename(path), len(names)))
 
-    # 1. 布局
-    missing = EXPECTED_ENTRIES - names
-    extra = names - EXPECTED_ENTRIES
+    init_source = contents.get("{}/__init__.py".format(PACKAGE_NAME), "")
+    compat_source = contents.get("{}/compat.py".format(PACKAGE_NAME), "")
+    manifest = contents.get("{}/blender_manifest.toml".format(PACKAGE_NAME), "")
+    bl_info = read_bl_info(init_source) if init_source else None
+    package_version = (".".join(str(part) for part in bl_info.get("version", ()))
+                       if bl_info else read_manifest_field(manifest, "version") or "")
+
+    # 1. 布局（清单按版本算：老版本的包不该被要求带 2.25.0 才有的模块）
+    expected = expected_entries(package_version)
+    missing = expected - names
+    extra = names - expected
     if missing:
         problems.append("缺少文件：{}".format(", ".join(sorted(missing))))
     if extra:
@@ -130,12 +167,7 @@ def inspect(path):
     if dirty:
         problems.append("夹带了缓存文件：{}".format(", ".join(sorted(dirty))))
 
-    init_source = contents.get("{}/__init__.py".format(PACKAGE_NAME), "")
-    compat_source = contents.get("{}/compat.py".format(PACKAGE_NAME), "")
-    manifest = contents.get("{}/blender_manifest.toml".format(PACKAGE_NAME), "")
-
     # 3. 元数据一致
-    bl_info = read_bl_info(init_source) if init_source else None
     if bl_info is None:
         problems.append("__init__.py 里找不到 bl_info（4.0/4.1 靠它识别插件）")
     else:

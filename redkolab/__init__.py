@@ -31,6 +31,14 @@
        （已启用插件 / 键位 / 界面偏好 / 主题 / 本插件偏好），每项如实报告
        已应用 / 跳过 / 失败；两侧都能一键「恢复出厂启动布局」。
        偏好设置文件不能跨大版本直拷，这里只做语义迁移
+    16. 场景维护（2.25.0）：N 面板 ▸ 建模页 ▸「场景维护」区域，**只有一个按钮**
+       「扫描并清理游离体块」。点一下 → 扫描（只读，默认不改场景）→ 结果预览弹窗
+       → 用户明确确认后才执行安全清理。判据是**局部空间聚类**（所属集合 / 实例分支 /
+       局部资产为基准，包围盒中心 + 尺寸，距离中位数 + MAD），不是「坐标 > 1000」；
+       集合实例逐实例展开变换。删除前遍历**全部**布尔修改器（OBJECT 与 COLLECTION
+       两种操作数）做引用保护：被引用的刀具、有子级、共享依赖、归属不确定的一律不删；
+       执行前先另存独立备份，备份校验通过才动手，算符带 UNDO 可 Ctrl+Z。
+       **纯本地实现：本插件原本没有 DeepSeek / API 接口，所以 API 不可用时也能完整工作**
 
 分页（样式参考插件库里 ZML_LAB 的做法）：
     N 面板里最上面一排「建模 | 工具 | 主题」三个按钮，点了只显示该页的面板：
@@ -52,6 +60,7 @@
     theme.py    主题颜色（控件颜色目标列表、分组、自定义配色、字体、配色预设）
     layout.py   页面布局（抓取 / 还原工作区与区域划分）
     panels.py   N 面板顺序（面板顺序读写、按注册顺序重排自己的面板）
+    stray.py    场景维护（游离体块扫描 / 局部聚类 / 布尔引用保护 / 安全清理，2.25.0）
     ops.py      功能算符
     ui.py       饼菜单、N 面板、偏好设置
 """
@@ -59,7 +68,7 @@
 bl_info = {
     "name": "红红子lab (REDKO_LAB)",
     "author": "Red04",
-    "version": (2, 24, 1),
+    "version": (2, 25, 0),
     "blender": (4, 0, 0),
     "location": "3D 视图 ▸ 侧栏(N) ▸ 红红子lab（建模 / 工具 / 主题 三页）；饼菜单默认快捷键 Ctrl+E",
     "description": "一键删材质、应用/删除修改器、一键楼梯、一键翻面、反面检测、查看面朝向、隐藏刀具、刀具恢复正常物体；主题控件配色与字体、页面布局、面板顺序；4.0 与 5.2 之间跨版本迁移（导出 JSON / 逐项重建）+ 恢复出厂启动布局（REDKO_LAB）",
@@ -70,7 +79,7 @@ bl_info = {
 
 import bpy
 
-from . import compat, ops, pages, panels, stairs, theme, ui
+from . import compat, ops, pages, panels, stairs, stray, theme, ui
 
 #: 注册顺序：偏好设置 → 算符 → 界面（分页标签条排在最前）
 _classes = (
@@ -114,6 +123,10 @@ _classes = (
     ops.HHZ_OT_theme_save_preferences,
     ops.HHZ_OT_section_drag,
     ops.HHZ_OT_zml_lab_update,
+    # 2.25.0：场景维护（游离体块扫描 / 定位 / 安全清理 + 「场景维护」面板），
+    # 全部定义在 stray.py 里，这里只负责注册 —— ops.py / ui.py 一个字没改
+    stray.HHZ_OT_locate_stray_block,
+    stray.HHZ_OT_scan_stray_blocks,
     ui.HHZ_MT_pie,
     pages.HHZ_PT_pages,
     ui.HHZ_PT_main,
@@ -122,6 +135,7 @@ _classes = (
     ui.HHZ_PT_settings,
     ui.HHZ_PT_order,
     ui.HHZ_PT_layout,
+    stray.HHZ_PT_stray,
 )
 
 
