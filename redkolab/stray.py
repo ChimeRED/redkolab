@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """红红子lab 场景维护：扫描并清理游离体块（2.25.0）+ 应用宿主布尔并删除刀具（2.26.0）
++ 无效刀具的无影响证明并入同一个「扫描并清理游离体块」（2.27.0）
 
 一个**独立模块**：面板「场景维护」放两个并列按钮
 「扫描并清理游离体块」与「应用宿主布尔并删除刀具」；点前一个 →
 扫描 → 分析 → 结果预览弹窗 → 用户**明确确认**之后才执行安全清理。
 默认只扫描，不碰场景。
+
+2.27.0 把「清理无效刀具（远离宿主 / 未作用在表面）」**合进第一个按钮**（面板仍然
+只有两个按钮，不新增第三个）：扫描阶段除了原有的 A 档游离体块，还会对**全部 B 档**
+（被布尔引用的刀具）逐个（刀具, 宿主）做**无影响证明**，见下文「无影响证明」。
 
 2.26.0 再加的第二个按钮（**A 档清理那条流程一个字没改**）：
 
@@ -55,6 +60,31 @@
 
 **任何情况下都不会通过删刀具间接破坏正常模型的布尔效果。**
 
+## 无影响证明（2.27.0，安全基石）
+
+一颗被布尔引用的刀具，如果它**对宿主的布尔结果没有任何影响**，那么删掉它，
+宿主的网格**一个顶点都不会变** —— 所以**不需要应用（烘焙）布尔**，
+也没有形状变化风险。「没有影响」必须被**证明**，不能靠猜：
+
+1. **几何预筛**（快，只用来提前给出可读原因）：刀具世界 AABB 与宿主世界 AABB
+   **不相交** -> ``far``；相交但刀具**完全包住宿主** -> ``encloses``（危险：
+   difference 会把宿主整个吃掉，一律不清理，只报告）；其它 -> 正常进入下一步。
+2. **精确证明**（必须做）：把宿主上**引用这颗刀具的全部布尔修改器**的
+   ``show_viewport`` 逐个置 False -> ``depsgraph.update()`` -> 取宿主**求值网格**
+   顶点快照 -> 恢复 True -> 再取一次 -> **顶点数 + 排序后逐项坐标（容差 1e-6）
+   + 面数**全部相同才算这一对「无影响」。
+3. 一颗刀具可能有**多个宿主**（含集合型布尔）：**全部**宿主都无影响才算候选；
+   任何一台有影响 / 危险 / 未证明，这颗刀具整体不清理。
+4. 无论成败都用 ``try/finally`` 把 ``show_viewport`` 恢复原值，并在最后**逐个断言**
+   已经还原（不还原就是改坏用户的场景）。
+5. 类别：``far``（无影响且 AABB 不相交）/ ``no_effect``（无影响但 AABB 相交，
+   例如刀具在宿主的内部空腔里）/ ``affects``（有影响，不清理）/ ``encloses``
+   （危险，不清理）/ ``unknown``（证明过程出错或没证明完，不清理）。
+6. 证明为 ``far`` / ``no_effect`` 的刀具**并入同一次「执行安全清理」的候选清单**，
+   与 A 档游离体块一起在预览的同一张表里出现；A 档判据与 2.25.0 一个字没改。
+7. 执行阶段会**重新证明一次**（预览可能开着很久，场景可能已变），删除前后还会
+   对受影响宿主的求值网格**再比一次顶点快照**，结果写进报告。
+
 ## 安全清理
 
 1. 当前文件未保存 → 提示先保存并中止；
@@ -76,6 +106,7 @@ bpy 适配层（``collect_scene`` / ``scan`` / ``cleanup`` / ``write_report`` /
 """
 
 import datetime
+import hashlib
 import math
 import os
 import re
@@ -170,6 +201,45 @@ REPORT_NAME_PATTERN = r"^blender_stray_cleanup_report_\d{8}-\d{6}\.txt$"
 #: 最新一份报告的固定名（覆盖写，方便用户直接打开）
 REPORT_LATEST_NAME = "latest.txt"
 
+# ------------------------------------------------ 无影响证明常量（2.27.0）
+
+#: 无影响证明里顶点比较的容差（浮点求值噪声远小于它，真实形状变化远大于它）
+PROOF_TOLERANCE = 1e-6
+
+#: 一次扫描最多证明多少个（刀具, 宿主）对；超出的标 ``unknown``、**一律不清理**
+#: （真实场景刀具几百颗时，逐对求值会非常慢；宁可少删，不可错删）
+PROOF_PAIR_LIMIT = 400
+
+#: 证明类别
+PROOF_FAR = "far"
+PROOF_NO_EFFECT = "no_effect"
+PROOF_AFFECTS = "affects"
+PROOF_ENCLOSES = "encloses"
+PROOF_UNKNOWN = "unknown"
+
+#: 类别 -> 中文说明（面板 / 报告 / 预览共用一份）
+PROOF_LABELS = {
+    PROOF_FAR: "far（飞离宿主，AABB 不相交）",
+    PROOF_NO_EFFECT: "no_effect（未作用在宿主表面，AABB 相交）",
+    PROOF_AFFECTS: "affects（有影响，保护）",
+    PROOF_ENCLOSES: "encloses（包住宿主，危险，保护）",
+    PROOF_UNKNOWN: "unknown（没证明完，保护）",
+}
+
+#: 只报告、绝不清理的类别
+PROOF_PROTECTED = (PROOF_AFFECTS, PROOF_ENCLOSES, PROOF_UNKNOWN)
+
+#: 预览 / 报告「类别」列里 A 档游离体块的名字
+CATEGORY_STRAY = "A 类游离"
+
+#: 预览 / 报告「类别」列的占位（没有证明结果的非候选）
+CATEGORY_NONE = "-"
+
+#: 宿主顶点快照对比结果的三态文本
+SNAPSHOT_SAME = "一致"
+SNAPSHOT_DIFF = "不同"
+SNAPSHOT_UNTESTED = "未测"
+
 #: 同一秒里连写报告时，时间戳最多往后推多少秒找一个空位
 REPORT_NAME_RETRY = 120
 
@@ -190,6 +260,12 @@ PURE_API = (
     "boolean_apply_groups", "cutter_pick_rows", "instance_impact",
     "instance_warning_lines", "apply_summary", "reason_kind",
     "apply_report_sections",
+    # 2.27.0：无影响证明（AABB 预筛 / 顶点快照对比 / 类别合成 / 报告小节）
+    "aabb_of", "aabb_intersects", "aabb_contains", "aabb_distance",
+    "aabb_relation", "sorted_points", "vertex_digest", "compare_snapshots",
+    "category_of_pair", "combine_pair_categories", "category_is_cleanable",
+    "snapshot_text", "proof_counts", "cutter_proof_reason",
+    "merge_proof_into_result", "proof_report_sections", "_proof_pair_block",
 )
 
 # ------------------------------------------------------------- 纯函数层开始
@@ -891,13 +967,33 @@ def candidate_names(result):
 
 
 def preview_rows(result, limit=PREVIEW_ROW_LIMIT):
-    """预览弹窗每一行的数据（纯函数）。"""
+    """预览弹窗每一行的数据（纯函数）。
+
+    2.27.0 起同一张表里 A 档游离体块与「已证明无效的刀具」并列，每行多两列：
+    **类别**（A 类游离 / far / no_effect / affects / encloses / unknown）与
+    **宿主顶点快照**（一致 / 不同 / 未测）。可删除的只有
+    ``status == 'A'`` 的行和已证明 ``far`` / ``no_effect`` 的行。
+    """
     rows = []
     for item in ((result or {}).get("anomalies") or ())[:limit]:
+        status = item["status"]
+        category = item.get("category") or (
+            CATEGORY_STRAY if status == STATUS_CANDIDATE else CATEGORY_NONE)
+        snapshot = item.get("snapshot") or SNAPSHOT_UNTESTED
+        proof_hosts = item.get("proof_hosts") or item.get("hosts") or []
+        deletable = bool(status == STATUS_CANDIDATE
+                         or item.get("category") in (PROOF_FAR, PROOF_NO_EFFECT))
         rows.append({
             "name": item["name"],
-            "status": item["status"],
+            "status": status,
             "status_label": item["status_label"],
+            "category": category,
+            "category_label": item.get("category_label")
+            or PROOF_LABELS.get(category, ""),
+            "snapshot": snapshot,
+            "proof_hosts": ", ".join(proof_hosts) or "-",
+            "proof_distance": format_number(item.get("proof_distance") or 0.0),
+            "proof_reason": item.get("proof_reason") or "-",
             "collections": ", ".join(item["collections"]) or "(无集合)",
             "loc": format_vector(item["loc"]),
             "size": format_vector(item["size"]),
@@ -907,7 +1003,7 @@ def preview_rows(result, limit=PREVIEW_ROW_LIMIT):
             "hosts": ", ".join(item["hosts"]) or "-",
             "reasons": "；".join(item["reasons"]) or "-",
             "suggestion": item["suggestion"],
-            "deletable": item["status"] == STATUS_CANDIDATE,
+            "deletable": deletable,
         })
     return rows
 
@@ -1024,7 +1120,7 @@ def report_lines(result, title="扫描报告", extra=None):
             row["host"], row["modifier"], row["operation"], row["kind"]))
     lines.append("")
 
-    lines.append("--- 六、安全候选（A 档，唯一允许自动删除的一档）---")
+    lines.append("--- 六、安全候选（A 档游离体块 + 已证明无效的刀具）---")
     candidates = (result or {}).get("candidates") or []
     if not candidates:
         lines.append("  （无）")
@@ -1033,7 +1129,8 @@ def report_lines(result, title="扫描报告", extra=None):
     lines.append("")
 
     lines.append("--- 七、跳过 / 受保护对象及原因 ---")
-    skipped = [item for item in anomalies if item["status"] != STATUS_CANDIDATE]
+    candidate_set = set(candidates)
+    skipped = [item for item in anomalies if item["name"] not in candidate_set]
     if not skipped:
         lines.append("  （无）")
     for item in skipped:
@@ -1061,6 +1158,7 @@ def report_lines(result, title="扫描报告", extra=None):
         lines.append("  {}".format(line))
     lines.append("")
     lines.extend(apply_report_sections(result))
+    lines.extend(proof_report_sections(result))
     lines.append("说明：本插件原本没有 DeepSeek / API 接口，这个功能纯本地实现，"
                  "API 不可用时也能完整工作。")
     return lines
@@ -1348,6 +1446,463 @@ def apply_report_sections(result):
     return lines
 
 
+# ------------------------------------------- 无影响证明（纯函数，2.27.0）
+
+
+def aabb_of(center, size):
+    """``(中心, 尺寸)`` -> ``((minx, miny, minz), (maxx, maxy, maxz))``（纯函数）。"""
+    try:
+        center = tuple(float(value) for value in (center or ()))
+        size = tuple(abs(float(value)) for value in (size or ()))
+    except (TypeError, ValueError):
+        return ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    if len(center) != 3 or len(size) != 3:
+        return ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    low = tuple(center[index] - size[index] / 2.0 for index in range(3))
+    high = tuple(center[index] + size[index] / 2.0 for index in range(3))
+    return (low, high)
+
+
+def aabb_intersects(left, right, tolerance=0.0):
+    """两个 AABB 是否相交（纯函数；``tolerance`` 让判据更严格）。"""
+    if not left or not right:
+        return False
+    slack = float(tolerance)
+    for index in range(3):
+        if left[1][index] < right[0][index] + slack:
+            return False
+        if right[1][index] < left[0][index] + slack:
+            return False
+    return True
+
+
+def aabb_contains(outer, inner, tolerance=0.0):
+    """``outer`` 是否完全包住 ``inner``（纯函数）。"""
+    if not outer or not inner:
+        return False
+    slack = float(tolerance)
+    for index in range(3):
+        if inner[0][index] < outer[0][index] - slack:
+            return False
+        if inner[1][index] > outer[1][index] + slack:
+            return False
+    return True
+
+
+def aabb_distance(left, right):
+    """两个 AABB 之间的最近距离（纯函数；相交或接触返回 0.0）。"""
+    if not left or not right:
+        return 0.0
+    total = 0.0
+    for index in range(3):
+        low = max(left[0][index], right[0][index])
+        high = min(left[1][index], right[1][index])
+        gap = low - high
+        if gap > 0.0:
+            total += gap * gap
+    return math.sqrt(total)
+
+
+def aabb_relation(cutter_box, host_box):
+    """刀具 AABB 与宿主 AABB 的关系（纯函数），返回 ``(关系, 距离)``。
+
+    关系只有三种：``'far'``（不相交）/ ``'encloses'``（相交且刀具包住宿主）/
+    ``'overlap'``（其它相交）。这只是**预筛**，最终结论一律以顶点快照对比为准。
+    """
+    if not cutter_box or not host_box:
+        return "overlap", 0.0
+    span = aabb_distance(cutter_box, host_box)
+    if not aabb_intersects(cutter_box, host_box):
+        return "far", span
+    if aabb_contains(cutter_box, host_box):
+        return "encloses", 0.0
+    return "overlap", 0.0
+
+
+def sorted_points(points):
+    """把顶点坐标按固定顺序排好（纯函数）。
+
+    布尔求解器会重新编号顶点，所以「逐项比较」必须先排序 ——
+    否则同一份几何只要顶点顺序变了就会被误判成「有影响」（那只会更保守，
+    但会白白保护一大堆其实无效的刀具）。
+    """
+    cleaned = []
+    for point in points or ():
+        try:
+            cleaned.append((float(point[0]), float(point[1]), float(point[2])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    cleaned.sort()
+    return cleaned
+
+
+def vertex_digest(points, tolerance=PROOF_TOLERANCE):
+    """顶点快照摘要（纯函数）：排序后按容差精度量化再 sha256。"""
+    quantum = max(abs(float(tolerance)), 1e-9)
+    chunks = []
+    for point in sorted_points(points):
+        chunks.append("{},{},{}".format(
+            int(round(point[0] / quantum)),
+            int(round(point[1] / quantum)),
+            int(round(point[2] / quantum))))
+    return hashlib.sha256(";".join(chunks).encode("utf-8")).hexdigest()[:16]
+
+
+def compare_snapshots(before, after, tolerance=PROOF_TOLERANCE):
+    """逐顶点比较两个求值网格快照（纯函数）。
+
+    快照是 ``{"points": [(x, y, z), ...], "polygons": 面数}``。判据**全部**满足
+    才算「没有影响」：
+
+    1. 顶点数相同；
+    2. 排序后逐项坐标差 <= ``tolerance``；
+    3. 面数相同（顶点一样但面不一样也是变了，宁可多保护）。
+
+    返回 dict：``identical`` / ``reason`` / ``before_count`` / ``after_count`` /
+    ``before_polygons`` / ``after_polygons`` / ``max_delta`` / ``before_digest`` /
+    ``after_digest``。
+    """
+    before = before or {}
+    after = after or {}
+    before_points = list(before.get("points") or ())
+    after_points = list(after.get("points") or ())
+    report = {
+        "identical": False,
+        "reason": "",
+        "before_count": len(before_points),
+        "after_count": len(after_points),
+        "before_polygons": int(before.get("polygons") or 0),
+        "after_polygons": int(after.get("polygons") or 0),
+        "max_delta": 0.0,
+        "before_digest": vertex_digest(before_points, tolerance),
+        "after_digest": vertex_digest(after_points, tolerance),
+    }
+    if report["before_count"] != report["after_count"]:
+        report["reason"] = "顶点数不同（{} vs {}）".format(
+            report["before_count"], report["after_count"])
+        return report
+    if report["before_polygons"] != report["after_polygons"]:
+        report["reason"] = "面数不同（{} vs {}）".format(
+            report["before_polygons"], report["after_polygons"])
+        return report
+    limit = float(tolerance)
+    worst = 0.0
+    for index, (left, right) in enumerate(zip(sorted_points(before_points),
+                                              sorted_points(after_points))):
+        for axis in range(3):
+            delta = abs(left[axis] - right[axis])
+            if delta > worst:
+                worst = delta
+            if delta > limit:
+                report["max_delta"] = worst
+                report["reason"] = "第 {} 个顶点坐标差 {:.3e} > 容差 {:g}".format(
+                    index, delta, limit)
+                return report
+    report["max_delta"] = worst
+    report["identical"] = True
+    report["reason"] = "顶点数 / 面数相同，{} 个顶点逐项一致（最大偏差 {:.3e}）".format(
+        report["before_count"], worst)
+    return report
+
+
+def category_of_pair(relation, proof):
+    """一个（刀具, 宿主）对的类别（纯函数）。"""
+    if not proof or not proof.get("proved"):
+        return PROOF_UNKNOWN
+    if not proof.get("identical"):
+        return PROOF_AFFECTS
+    if relation == "encloses":
+        return PROOF_ENCLOSES
+    if relation == "far":
+        return PROOF_FAR
+    return PROOF_NO_EFFECT
+
+
+def combine_pair_categories(categories):
+    """一颗刀具在它**全部**宿主上的类别（纯函数）。
+
+    多宿主取最保守的那一个：只要有一台有影响 / 危险 / 没证明完，
+    这颗刀具整体不清理。
+    """
+    seen = [value for value in (categories or ()) if value]
+    if not seen:
+        return PROOF_UNKNOWN
+    for kind in PROOF_PROTECTED:
+        if kind in seen:
+            return kind
+    if all(value == PROOF_FAR for value in seen):
+        return PROOF_FAR
+    return PROOF_NO_EFFECT
+
+
+def category_is_cleanable(category):
+    """这个类别能不能进「安全候选」（纯函数；只有 far / no_effect 能）。"""
+    return category in (PROOF_FAR, PROOF_NO_EFFECT)
+
+
+def snapshot_text(pairs):
+    """一颗刀具的宿主顶点快照对比结果文本（纯函数）：一致 / 不同 / 未测。"""
+    proved = [pair for pair in (pairs or ()) if pair.get("proved")]
+    if not proved:
+        return SNAPSHOT_UNTESTED
+    if all(pair.get("identical") for pair in proved):
+        return SNAPSHOT_SAME
+    return SNAPSHOT_DIFF
+
+
+def proof_counts(pairs):
+    """按类别统计证明对数（纯函数）。"""
+    counts = {"pairs": 0, "proved": 0, "restored": 0,
+              PROOF_FAR: 0, PROOF_NO_EFFECT: 0, PROOF_AFFECTS: 0,
+              PROOF_ENCLOSES: 0, PROOF_UNKNOWN: 0}
+    for pair in pairs or ():
+        counts["pairs"] += 1
+        if pair.get("proved"):
+            counts["proved"] += 1
+        if pair.get("restored"):
+            counts["restored"] += 1
+        kind = pair.get("category") or PROOF_UNKNOWN
+        if kind in counts:
+            counts[kind] += 1
+    return counts
+
+
+def cutter_proof_reason(category, pairs):
+    """一颗刀具的证明原因（纯函数，面板 / 报告共用一段文字）。"""
+    group = list(pairs or ())
+    if category == PROOF_FAR:
+        spans = [float(pair.get("distance") or 0.0) for pair in group]
+        return "全部 {} 个宿主都实测无影响，且包围盒不相交（最近距离 {:.3f}）".format(
+            len(group), min(spans) if spans else 0.0)
+    if category == PROOF_NO_EFFECT:
+        return ("全部 {} 个宿主都实测无影响（启用 / 禁用这些布尔修改器的宿主顶点快照"
+                "完全一致），包围盒相交但没作用在宿主表面".format(len(group)))
+    if category == PROOF_AFFECTS:
+        bad = [pair for pair in group if pair.get("category") == PROOF_AFFECTS]
+        detail = "；".join("宿主 {} {}".format(pair.get("host"), pair.get("reason") or "不同")
+                          for pair in bad[:3])
+        return "有宿主被真实影响，绝不清理：{}".format(detail or "-")
+    if category == PROOF_ENCLOSES:
+        bad = [pair for pair in group if pair.get("category") == PROOF_ENCLOSES]
+        names = ", ".join(str(pair.get("host")) for pair in bad[:4]) or "-"
+        return "刀具包围盒完全包住宿主（{}）：difference 会把宿主整个吃掉，危险，只报告不清理".format(
+            names)
+    unknown = [pair for pair in group if not pair.get("proved")]
+    detail = "；".join(str(pair.get("reason") or "未证明") for pair in unknown[:3])
+    return "没能证明无影响（{}），一律不清理".format(detail or "未证明")
+
+
+def _proof_pair_block(pair, index):
+    """报告里一个（刀具, 宿主）对的行块（纯函数）。"""
+    return [
+        "  [{}] 刀具 {} <- 宿主 {}".format(
+            index, pair.get("cutter") or "?", pair.get("host") or "?"),
+        "      类别      : {} - {}".format(pair.get("category") or PROOF_UNKNOWN,
+                                          PROOF_LABELS.get(pair.get("category") or "", "")),
+        "      引用修改器: {}".format(", ".join(pair.get("modifiers") or ()) or "-"),
+        "      包围盒关系: {}   到宿主距离: {}".format(
+            pair.get("relation") or "?", format_number(pair.get("distance") or 0.0)),
+        "      顶点快照  : 禁用时 {} 个顶点 / {} 面（{}）".format(
+            pair.get("before_count") or 0, pair.get("before_polygons") or 0,
+            pair.get("before_digest") or "-"),
+        "                  启用时 {} 个顶点 / {} 面（{}）".format(
+            pair.get("after_count") or 0, pair.get("after_polygons") or 0,
+            pair.get("after_digest") or "-"),
+        "      对比结论  : {}（最大偏差 {}）".format(
+            snapshot_text([pair]), format_number(pair.get("max_delta") or 0.0)),
+        "      证明说明  : {}".format(pair.get("reason") or "-"),
+        "      修改器还原: {}".format("已还原" if pair.get("restored") else "未验证 / 未还原"),
+    ]
+
+
+def merge_proof_into_result(result, proof):
+    """把无影响证明并进扫描结果（纯函数）。
+
+    * 证明为 ``far`` / ``no_effect`` 的刀具**并入候选**（和 A 档一起删）；
+    * 每颗被证明的刀具在异常表里**一定有一行**（原本不是异常也补一行），
+      否则预览的同一张表里看不到它的类别与快照结论；
+    * 其它类别（``affects`` / ``encloses`` / ``unknown``）只加类别与原因，
+      **不进候选**、不可勾选、绝不删除。
+    """
+    result = result if result is not None else {}
+    proof = dict(proof or {})
+    pairs = list(proof.get("pairs") or ())
+    cutters = list(proof.get("cutters") or ())
+    anomalies = list(result.get("anomalies") or ())
+    by_name = {}
+    for item in anomalies:
+        by_name[item.get("name")] = item
+    by_cutter = {}
+    for row in cutters:
+        if row.get("cutter"):
+            by_cutter[row["cutter"]] = row
+
+    for name in sorted(by_cutter):
+        row = by_cutter[name]
+        item = by_name.get(name)
+        info = row.get("info") or {}
+        if item is None:
+            item = {
+                "name": name,
+                "status": STATUS_BOOLEAN,
+                "status_label": STATUS_LABELS.get(STATUS_BOOLEAN, "B"),
+                "suggestion": STATUS_SUGGESTIONS.get(STATUS_BOOLEAN, ""),
+                "collections": list(info.get("collections") or ()),
+                "loc": info.get("loc") or (0.0, 0.0, 0.0),
+                "size": info.get("size") or (0.0, 0.0, 0.0),
+                "hidden": bool(info.get("hidden")),
+                "wire": bool(info.get("wire")),
+                "display": info.get("display") or "",
+                "reference_count": int(info.get("reference_count") or 0),
+                "hosts": list(row.get("hosts") or ()),
+                "reasons": [],
+                "cluster": info.get("cluster") or ROOT_CLUSTER_KEY,
+                "size_max": max([float(value) for value in (info.get("size") or (0.0,))] or [0.0]),
+                "listed": True,
+            }
+            anomalies.append(item)
+            by_name[name] = item
+        item["category"] = row.get("category") or PROOF_UNKNOWN
+        item["category_label"] = PROOF_LABELS.get(row.get("category") or "", "")
+        item["snapshot"] = row.get("snapshot") or SNAPSHOT_UNTESTED
+        item["proof_hosts"] = list(row.get("hosts") or ())
+        item["proof_distance"] = float(row.get("distance") or 0.0)
+        item["proof_reason"] = row.get("reason") or ""
+        item["proof_modifiers"] = list(row.get("modifiers") or ())
+        if row.get("cleanable"):
+            item["listed"] = True
+            reason = "已证明对宿主无影响（{}）".format(
+                PROOF_LABELS.get(row.get("category") or "", row.get("category") or ""))
+            reasons = list(item.get("reasons") or ())
+            if reason not in reasons:
+                reasons.insert(0, reason)
+            item["reasons"] = reasons
+
+    candidates = list(result.get("candidates") or ())
+    added = [name for name in sorted(by_cutter)
+             if by_cutter[name].get("cleanable") and name not in candidates]
+    result["candidates"] = candidates + added
+    result["anomalies"] = anomalies
+    result["proof"] = proof
+
+    counts = proof_counts(pairs)
+    counts["cutters"] = len(cutters)
+    counts["candidates"] = len(added)
+    proof["counts"] = counts
+    counters = dict(result.get("counters") or {})
+    counters["anomalies"] = len(anomalies)
+    counters["candidates"] = len(result["candidates"])
+    counters["ineffective_candidates"] = len(added)
+    counters["proof_pairs"] = counts["pairs"]
+    counters["proof_proved"] = counts["proved"]
+    counters["proof_far"] = counts[PROOF_FAR]
+    counters["proof_no_effect"] = counts[PROOF_NO_EFFECT]
+    counters["proof_affects"] = counts[PROOF_AFFECTS]
+    counters["proof_encloses"] = counts[PROOF_ENCLOSES]
+    counters["proof_unknown"] = counts[PROOF_UNKNOWN]
+    result["counters"] = counters
+    return result
+
+
+def proof_report_sections(result):
+    """2.27.0 新增的四节（纯函数，行列表）。"""
+    result = result or {}
+    proof = result.get("proof") or {}
+    pairs = list(proof.get("pairs") or ())
+    cutters = list(proof.get("cutters") or ())
+    counts = proof.get("counts") or proof_counts(pairs)
+    lines = []
+
+    lines.append("--- 十四、无效刀具无影响证明：类别统计 ---")
+    if not pairs:
+        lines.append("  （本次没有对任何被布尔引用的刀具做无影响证明）")
+    else:
+        lines.append("  判据        : 宿主上引用这颗刀具的全部布尔修改器「启用 vs 禁用」时，"
+                     "宿主求值网格的顶点数 / 逐项坐标（容差 {:g}）/ 面数必须完全一致".format(
+                         PROOF_TOLERANCE))
+        lines.append("  证明对数    : {}（上限 {} 对，超出的标 unknown 且不清理）".format(
+            counts.get("pairs", 0), proof.get("limit", PROOF_PAIR_LIMIT)))
+        lines.append("  已证明      : {} 对；修改器状态已还原 {} 对".format(
+            counts.get("proved", 0), counts.get("restored", 0)))
+        lines.append("  far         : {} 对（无影响 + 包围盒不相交 = 飞离宿主）".format(
+            counts.get(PROOF_FAR, 0)))
+        lines.append("  no_effect   : {} 对（无影响 + 包围盒相交 = 没作用在表面）".format(
+            counts.get(PROOF_NO_EFFECT, 0)))
+        lines.append("  affects     : {} 对（有影响，一律不清理）".format(
+            counts.get(PROOF_AFFECTS, 0)))
+        lines.append("  encloses    : {} 对（包住宿主，危险，一律不清理）".format(
+            counts.get(PROOF_ENCLOSES, 0)))
+        lines.append("  unknown     : {} 对（没证明完，一律不清理）".format(
+            counts.get(PROOF_UNKNOWN, 0)))
+        lines.append("  并入安全候选: {} 颗刀具".format(counts.get("candidates", 0)))
+        if proof.get("elapsed"):
+            lines.append("  证明耗时    : {:.3f} 秒".format(float(proof.get("elapsed") or 0.0)))
+        if proof.get("skipped_pairs"):
+            lines.append("  没证明的对  : {}（超过本次上限，未证明 = 不清理）".format(
+                proof.get("skipped_pairs")))
+        if proof.get("restored") is False:
+            lines.append("  [注意] 有修改器的 show_viewport 没能还原，请检查场景！")
+    lines.append("")
+
+    lines.append("--- 十五、逐刀具证明结果 ---")
+    if not cutters:
+        lines.append("  （无）")
+    index = 0
+    for row in cutters:
+        lines.append("  刀具 {}  类别 {}  候选 {}".format(
+            row.get("cutter") or "?", row.get("category") or PROOF_UNKNOWN,
+            "是" if row.get("cleanable") else "否"))
+        lines.append("        宿主: {}".format(", ".join(row.get("hosts") or ()) or "-"))
+        lines.append("        引用修改器: {}".format(
+            ", ".join(row.get("modifiers") or ()) or "-"))
+        lines.append("        到宿主最近距离: {}".format(
+            format_number(row.get("distance") or 0.0)))
+        lines.append("        结论: {}".format(row.get("reason") or "-"))
+        for pair in row.get("pairs") or ():
+            index += 1
+            lines.extend(_proof_pair_block(pair, index))
+        lines.append("")
+    lines.append("")
+
+    lines.append("--- 十六、宿主顶点快照对比（删除前后）---")
+    check = (result or {}).get("host_check") or {}
+    hosts = check.get("hosts") or {}
+    if not hosts:
+        lines.append("  （本次没有删除无效刀具，或没有可对比的宿主）")
+    for name in sorted(hosts):
+        entry = hosts[name]
+        lines.append("  宿主 {}: 顶点快照 {}".format(
+            name, SNAPSHOT_SAME if entry.get("identical") else SNAPSHOT_DIFF))
+        lines.append("        删除前 {} 个顶点 / {} 面（{}）".format(
+            entry.get("before_count") or 0, entry.get("before_polygons") or 0,
+            entry.get("before_digest") or "-"))
+        lines.append("        删除后 {} 个顶点 / {} 面（{}）".format(
+            entry.get("after_count") or 0, entry.get("after_polygons") or 0,
+            entry.get("after_digest") or "-"))
+        lines.append("        对比: {}".format(entry.get("reason") or "-"))
+    if hosts:
+        lines.append("  结论: {}".format(
+            "全部宿主删除前后顶点快照完全一致（没有烘焙、宿主网格一个顶点都没变）"
+            if check.get("all_identical") else
+            "[注意] 有宿主删除前后不一致，请立刻 Ctrl+Z 并保留现场"))
+    lines.append("")
+
+    lines.append("--- 十七、已删除的无效刀具（本次）---")
+    deleted = [item for item in (result.get("deleted") or ())
+               if item.get("kind") == "ineffective"]
+    if not deleted:
+        lines.append("  （本次没有删除被证明无效的刀具）")
+    for item in deleted:
+        lines.append("  {}  类别 {}  宿主 {}  坐标 {}".format(
+            item.get("name") or "?", item.get("category") or "-",
+            ", ".join(item.get("hosts") or ()) or "-",
+            format_vector(item.get("loc") or (0.0, 0.0, 0.0))))
+    lines.append("  说明: 宿主上的布尔修改器原样保留（不应用、不改宿主网格）；"
+                 "刀具删掉后这些修改器会变成空布尔，下次扫描会落到 D 档只报告。")
+    lines.append("")
+    return lines
+
+
 # ------------------------------------------------------------- 纯函数层结束
 
 
@@ -1565,8 +2120,16 @@ def collect_scene(context=None):
     }
 
 
-def scan(context=None):
-    """扫描整场并缓存结果（只读，不修改场景）。"""
+def scan(context=None, prove_ineffective=False):
+    """扫描整场并缓存结果（只读，不修改场景）。
+
+    ``prove_ineffective=True`` 时（「扫描并清理游离体块」按钮走这条）：在 A–E 判定
+    之后**额外**对全部 B 档（被布尔引用的刀具）做无影响证明，并把证明为
+    ``far`` / ``no_effect`` 的刀具**并入同一次清理的候选**（2.27.0）。
+
+    默认 ``False``：纯扫描（2.25.0 的行为，也是 2.26.0「应用宿主布尔」那条流程和
+    回归用例用的路径），一个修改器都不碰。
+    """
     context = context or bpy.context
     started = time.time()
     snapshot = collect_scene(context)
@@ -1583,6 +2146,10 @@ def scan(context=None):
                      snapshot["instances"], snapshot["modifier_rows"],
                      elapsed=elapsed, meta=meta)
     result["scan_seconds"] = elapsed
+    if prove_ineffective:
+        proof = prove_ineffective_cutters(context, result)
+        merge_proof_into_result(result, proof)
+        result["prove_seconds"] = float(proof.get("elapsed") or 0.0)
     LAST_SCAN.clear()
     LAST_SCAN.update(result)
     EXCLUDED.clear()
@@ -1796,20 +2363,28 @@ def _largest_view3d(context):
 
 
 class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
-    """扫描并清理游离体块：先扫描（只读）→ 预览弹窗 → 用户确认后才清理。
+    """扫描并清理游离体块 + 已证明无效的刀具：先扫描（只读）→ 预览弹窗 → 用户确认后才清理。
 
-    预览弹窗里每个异常对象都列出：名称、所属集合、世界坐标、包围盒尺寸、
-    隐藏状态、是否 WIRE、被多少布尔修改器引用、宿主名称、判定原因、建议处理方式，
-    外加一个「定位」小按钮。**被布尔引用的对象在 UI 上不提供删除选项。**
+    2.27.0 起这个按钮**同时**负责「清理无效刀具（远离宿主 / 未作用在表面）」：
+    扫描阶段对全部 B 档（被布尔引用的刀具）做无影响证明，证明为
+    ``far`` / ``no_effect`` 的刀具并入**同一份**安全候选。
+
+    预览弹窗是**同一张表**：名称、类别（A 类游离 / far / no_effect / affects /
+    encloses / unknown）、宿主顶点快照（一致 / 不同 / 未测）、所属集合、世界坐标、
+    包围盒尺寸、隐藏状态、是否 WIRE、被多少布尔修改器引用、宿主名称、到宿主距离、
+    判定原因、建议处理方式，外加一个「定位」小按钮。
+    **只有 A 档与已证明无效（far / no_effect）的对象可删；affects / encloses /
+    unknown 只显示原因、不可勾选、绝不删除。**
     """
 
     bl_idname = "hhz.scan_stray_blocks"
     bl_label = "扫描并清理游离体块"
     bl_description = (
-        "按局部空间聚类扫描游离体块（默认只扫描不改场景）："
-        "逐个实例展开集合实例的变换，用中位数与 MAD 找异常值，"
-        "并遍历全部布尔修改器保护被引用的刀具；结果先在弹窗里预览，"
-        "**勾选「执行安全清理」再点确定**才动手（先另存备份，再删除，可 Ctrl+Z）"
+        "按局部空间聚类扫描游离体块，并对全部 B 档刀具做「无影响证明」"
+        "（宿主布尔启用 / 禁用时宿主求值网格的顶点快照必须完全一致）；"
+        "证明为 far / no_effect 的刀具并入同一份安全候选（默认只扫描不改场景）。"
+        "不烘焙、不改宿主网格；**勾选「执行安全清理」再点确定**才动手"
+        "（先另存备份，再删除，可 Ctrl+Z）"
     )
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -1822,7 +2397,8 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
     confirmed: BoolProperty(
         name="执行安全清理",
         description=(
-            "勾上并点确定才会真的删除 A 档安全候选。"
+            "勾上并点确定才会真的删除安全候选（A 档游离体块 + 已证明对宿主无影响"
+            "（far / no_effect）的刀具）。"
             "删除前会自动另存一份独立备份，备份校验通过才动手；"
             "不勾就只是扫描 + 写报告，场景一个字节都不改"
         ),
@@ -1846,8 +2422,20 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
                 counters["retained"]))
             box.label(text="扫描耗时 {:.3f} 秒  空布尔修改器 {} 个（只报告）".format(
                 float(result.get("elapsed") or 0.0), counters["empty_boolean"]))
+            proof = result.get("proof") or {}
+            counts = proof.get("counts") or {}
+            if proof:
+                box.label(text=(
+                    "无效刀具证明：{} 对（far {} / no_effect {} / affects {} / "
+                    "encloses {} / unknown {}）".format(
+                        counts.get("pairs", 0), counts.get(PROOF_FAR, 0),
+                        counts.get(PROOF_NO_EFFECT, 0), counts.get(PROOF_AFFECTS, 0),
+                        counts.get(PROOF_ENCLOSES, 0), counts.get(PROOF_UNKNOWN, 0))))
+                box.label(text="证明无影响并并入候选 {} 颗刀具；证明耗时 {:.3f} 秒".format(
+                    counts.get("candidates", 0), float(proof.get("elapsed") or 0.0)))
             layout.label(text="「定位」会改当前选择：取消其它选择并选中该对象", icon='INFO')
-            layout.label(text="被布尔引用的对象不提供删除选项", icon='LOCKED')
+            layout.label(text="被布尔引用的对象不提供删除选项，除非已证明对宿主无影响",
+                         icon='LOCKED')
             rows = preview_rows(result)
             for row in rows:
                 column = layout.column(align=True)
@@ -1856,10 +2444,15 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
                            icon='TRASH' if row["deletable"] else 'LOCKED')
                 button = head.operator("hhz.locate_stray_block", text="", icon='VIEWZOOM')
                 button.name = row["name"]
+                column.label(text="    类别 {}  宿主顶点快照 {}".format(
+                    row["category"], row["snapshot"]))
                 column.label(text="    集合 {}  坐标 {}  尺寸 {}".format(
                     row["collections"], row["loc"], row["size"]))
                 column.label(text="    隐藏 {}  WIRE {}  布尔引用 {} 个  宿主 {}".format(
                     row["hidden"], row["wire"], row["reference_count"], row["hosts"]))
+                if row["category"] not in (CATEGORY_STRAY, CATEGORY_NONE):
+                    column.label(text="    到宿主距离 {}  证明 {}".format(
+                        row["proof_distance"], row["proof_reason"]))
                 column.label(text="    原因 {}".format(row["reasons"]))
                 column.label(text="    建议 {}".format(row["suggestion"]))
             total = len(result.get("anomalies") or ())
@@ -1869,7 +2462,7 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
             layout.separator()
             if counters["candidates"]:
                 layout.prop(self, "confirmed")
-                layout.label(text="确认后只会删除 {} 个安全候选（先另存备份）".format(
+                layout.label(text="确认后只会删除 {} 个安全候选（A 档游离 + 已证明无效的刀具；先另存备份）".format(
                     counters["candidates"]), icon='CHECKMARK')
             else:
                 layout.label(text="本次没有可自动清理的候选，确定只会写入报告", icon='INFO')
@@ -1880,9 +2473,9 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
                 pass
 
     def invoke(self, context, event):
-        """点按钮：先扫描（只读），再弹预览。"""
+        """点按钮：先扫描 + 无影响证明（只读），再弹预览。"""
         if self.show_preview:
-            outcome = _run_scan(context, self)
+            outcome = _run_scan(context, self, prove=True)
             if outcome is None:
                 return {'CANCELLED'}
             return context.window_manager.invoke_props_dialog(self, width=760)
@@ -1890,7 +2483,7 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
 
     def execute(self, context):
         """弹窗点确定 / 面板直接执行：先扫描；勾了「执行安全清理」才真的清理。"""
-        result = _run_scan(context, self)
+        result = _run_scan(context, self, prove=True)
         if result is None:
             return {'CANCELLED'}
         counters = preview_counters(result)
@@ -1911,10 +2504,15 @@ class HHZ_OT_scan_stray_blocks(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _run_scan(context, operator):
-    """扫描 + 写报告（面板与算符共用）。"""
+def _run_scan(context, operator, prove=False):
+    """扫描 +（可选）无影响证明 + 写报告（面板与算符共用）。
+
+    ``prove=True`` 只给「扫描并清理游离体块」这条流程用：2.27.0 起它把
+    「清理无效刀具（远离宿主 / 未作用在表面）」**合并**进来了，扫描阶段就顺手
+    对全部 B 档做无影响证明，证明为 ``far`` / ``no_effect`` 的刀具并入候选。
+    """
     try:
-        result = scan(context)
+        result = scan(context, prove_ineffective=bool(prove))
     except Exception as error:
         operator.report({'ERROR'}, "扫描失败：{}".format(error))
         return None
@@ -1933,8 +2531,17 @@ def _run_scan(context, operator):
     return result
 
 
-def perform_cleanup(context, operator):
-    """执行安全清理：先备份、再复查、只删 A 档候选。返回是否真的跑完。
+def perform_cleanup(context, operator, prove=True):
+    """执行安全清理：先备份、再复查、只删候选。返回是否真的跑完。
+
+    复查分两路（2.27.0）：
+
+    * **A 档游离体块**：重新扫描一遍，只删「预览里是候选、复查里仍然是候选」的；
+    * **已证明无效的刀具**：**重新证明一次**（预览可能开着很久，场景可能已变），
+      仍然 ``far`` / ``no_effect`` 才删，否则记进「复查挡下」。
+
+    删除前还会把受影响宿主的求值网格快照下来，删完再比一次（``host_check``），
+    结论写进报告 —— 这是「删了宿主一个顶点都没变」的运行时证据。
 
     为什么删除走 ``bpy.data.objects.remove(..., do_unlink=True)`` 而不是
     ``bpy.ops.object.delete``：
@@ -1963,7 +2570,7 @@ def perform_cleanup(context, operator):
         operator.report({'ERROR'}, "备份失败，已中止（没有删除任何对象）：{}".format(problem))
         return False
 
-    # 复查：重新扫描一遍，只删「预览里是候选、复查里仍然是候选」的对象
+    # 复查：重新扫描一遍（纯空间判定，不证明），只删「预览里是候选、复查里仍然是候选」的 A 档
     try:
         fresh = scan(context)
     except Exception as error:
@@ -1971,7 +2578,40 @@ def perform_cleanup(context, operator):
         return False
     fresh_candidates = set(candidate_names(fresh))
     allowed = [name for name in previewed if name in fresh_candidates]
-    blocked = [name for name in previewed if name not in fresh_candidates]
+    pending = [name for name in previewed if name not in fresh_candidates]
+
+    # 无效刀具：执行前**重新证明一次**（只证明这次真要删的那几颗）
+    proof = None
+    by_cutter = {}
+    if prove and pending:
+        try:
+            _snapshot, table, _fresh_result = _fresh_reference_scan(context)
+            proof = prove_ineffective_cutters(
+                context, {"references": table["references"]}, only_names=pending)
+        except Exception as error:
+            operator.report({'ERROR'}, "执行前重新证明失败，已中止：{}".format(error))
+            return False
+        by_cutter = dict((row["cutter"], row)
+                         for row in proof.get("cutters") or () if row.get("cutter"))
+        allowed = allowed + [name for name in pending
+                             if (by_cutter.get(name) or {}).get("cleanable")]
+        blocked = [name for name in pending
+                   if not (by_cutter.get(name) or {}).get("cleanable")]
+    else:
+        blocked = pending
+
+    # 删除前：受影响宿主的求值网格快照（删完再比一次，作为「宿主没变」的运行时证据）
+    host_names = sorted(set(host
+                            for name in allowed
+                            for host in ((by_cutter.get(name) or {}).get("hosts") or ())))
+    host_before = {}
+    for host_name in host_names:
+        host = bpy.data.objects.get(host_name)
+        if host is None or getattr(host, "type", "") != 'MESH':
+            continue
+        snapshot = _evaluated_snapshot(host, context)
+        if snapshot is not None:
+            host_before[host_name] = snapshot
 
     details = []
     deleted = []
@@ -1979,12 +2619,19 @@ def perform_cleanup(context, operator):
         obj = bpy.data.objects.get(name)
         if obj is None:
             continue
+        row = by_cutter.get(name) or {}
         entry = _anomaly_by_name(fresh, name)
+        if entry is None:
+            entry = _anomaly_by_name(result, name)
         details.append({
             "name": name,
-            "loc": entry["loc"] if entry else (0.0, 0.0, 0.0),
-            "collections": entry["collections"] if entry else [],
-            "reason": "；".join(entry["reasons"]) if entry else "",
+            "kind": "ineffective" if row else "stray",
+            "category": row.get("category") or CATEGORY_STRAY,
+            "hosts": list(row.get("hosts") or ()),
+            "loc": (entry or {}).get("loc") or (0.0, 0.0, 0.0),
+            "collections": (entry or {}).get("collections") or [],
+            "reason": ("；".join((entry or {}).get("reasons") or ())
+                       or row.get("reason") or ""),
         })
         try:
             bpy.data.objects.remove(obj, do_unlink=True)
@@ -1994,11 +2641,54 @@ def perform_cleanup(context, operator):
     still_there = [item["name"] for item in details
                    if bpy.data.objects.get(item["name"]) is not None]
 
+    # 删除后：再取一次宿主求值网格快照，逐顶点比一遍
+    host_check = {"hosts": {}, "all_identical": bool(host_before)}
+    try:
+        (context or bpy.context).evaluated_depsgraph_get().update()
+    except Exception:
+        pass
+    for host_name, snapshot in host_before.items():
+        host = bpy.data.objects.get(host_name)
+        after = _evaluated_snapshot(host, context)
+        if after is None:
+            host_check["hosts"][host_name] = {
+                "identical": False, "before_count": len(snapshot.get("points") or ()),
+                "after_count": 0, "before_polygons": snapshot.get("polygons") or 0,
+                "after_polygons": 0, "before_digest": vertex_digest(snapshot.get("points")),
+                "after_digest": "", "reason": "删除后取不到宿主求值网格"}
+            host_check["all_identical"] = False
+            continue
+        comparison = compare_snapshots(snapshot, after)
+        host_check["hosts"][host_name] = comparison
+        if not comparison.get("identical"):
+            host_check["all_identical"] = False
+    if not host_before:
+        host_check["all_identical"] = True
+
     result["deleted"] = deleted
     result["backup"] = backup
-    result["outcome"] = "已删除 {} 个安全候选".format(len(deleted))
+    if proof is not None:
+        result["proof"] = proof
+        result["recheck_proof"] = {
+            "pairs": proof.get("pairs") or (),
+            "cutters": proof.get("cutters") or (),
+            "counts": proof.get("counts") or {},
+            "limit": proof.get("limit"),
+            "elapsed": proof.get("elapsed"),
+            "restored": proof.get("restored"),
+            "skipped_pairs": proof.get("skipped_pairs"),
+            "rechecked_names": list(pending),
+        }
+    result["host_check"] = host_check
+    result["outcome"] = "已删除 {} 个候选（A 档游离 {} 个 / 已证明无效的刀具 {} 个）".format(
+        len(deleted),
+        len([item for item in deleted if item.get("kind") != "ineffective"]),
+        len([item for item in deleted if item.get("kind") == "ineffective"]))
     extra = cleanup_lines(deleted, blocked, backup, blocked)
     extra.append("删除后仍存在 {} 个（失败）".format(len(still_there)))
+    if host_check["hosts"]:
+        extra.append("删除前后宿主顶点快照: {}".format(
+            "全部一致" if host_check["all_identical"] else "[注意] 有不一致，请立刻 Ctrl+Z"))
     try:
         path, note = write_report(result, title="清理报告", extra=extra)
         result["report_path"] = path
@@ -2010,6 +2700,14 @@ def perform_cleanup(context, operator):
     operator.report({'INFO'}, "已删除 {} 个，备份 {}{}".format(
         len(deleted), backup,
         ("；复查挡下 {}".format(len(blocked))) if blocked else ""))
+    if host_check["hosts"]:
+        if host_check["all_identical"]:
+            operator.report({'INFO'},
+                            "删除前后 {} 个宿主的顶点快照完全一致（没有烘焙、没有改宿主网格）".format(
+                                len(host_check["hosts"])))
+        else:
+            operator.report({'WARNING'},
+                            "有宿主的顶点快照在删除后变了，请立刻 Ctrl+Z 并保留现场")
     return True
 
 
@@ -2175,6 +2873,362 @@ def _fresh_reference_scan(context=None):
     result = analyze(snapshot["records"], snapshot["collections"],
                      snapshot["instances"], snapshot["modifier_rows"])
     return snapshot, table, result
+
+
+def _matrix_to_flat(matrix):
+    """把 4x4 矩阵（mathutils.Matrix 或 16 元组）摊平成 16 元组（适配层小工具）。"""
+    try:
+        if len(matrix) == 16:
+            return tuple(float(value) for value in matrix)
+    except TypeError:
+        pass
+    return tuple(float(value) for row in matrix for value in row)
+
+
+def _matrix_is_identity(matrix, tolerance=1e-9):
+    """矩阵是不是单位矩阵（适配层小工具）。"""
+    try:
+        values = _matrix_to_flat(matrix)
+    except Exception:
+        return True
+    if len(values) != 16:
+        return True
+    for index, value in enumerate(values):
+        expected = 1.0 if index in (0, 5, 10, 15) else 0.0
+        if abs(value - expected) > tolerance:
+            return False
+    return True
+
+
+def _safe_world_matrix(obj, depth=0):
+    """物体的世界矩阵（适配层，返回摊平的 16 元组）。
+
+    ``hide_viewport``（在视口中禁用）的物体**不参与依赖图求值**，
+    ``matrix_world`` 会停在单位矩阵上（实测 4.0.2 / 5.2.2 都是），
+    照它算包围盒就会把隐藏刀具搬到原点。这里退回到 ``matrix_basis``
+    （局部变换本身总是有效的），有父级时按父链累乘，深度上限防病态场景。
+    """
+    try:
+        matrix = _matrix_to_flat(obj.matrix_world)
+    except Exception:
+        matrix = None
+    if matrix is not None and not _matrix_is_identity(matrix):
+        return matrix
+    try:
+        basis = _matrix_to_flat(obj.matrix_basis)
+    except Exception:
+        return matrix if matrix is not None else matrix_identity()
+    if _matrix_is_identity(basis):
+        return matrix if matrix is not None else matrix_identity()
+    parent = getattr(obj, "parent", None)
+    if parent is None or depth > 16:
+        return basis
+    try:
+        return matrix_multiply(
+            matrix_multiply(_safe_world_matrix(parent, depth + 1),
+                            _matrix_to_flat(parent.matrix_parent_inverse)),
+            basis)
+    except Exception:
+        return basis
+
+
+def _world_box(obj):
+    """物体在世界坐标下的 AABB（适配层，只读）；拿不到返回 ``None``。"""
+    if obj is None:
+        return None
+    corners = []
+    try:
+        corners = [tuple(corner) for corner in obj.bound_box]
+    except Exception:
+        corners = []
+    if not corners or all(all(abs(value) < 1e-12 for value in corner) for corner in corners):
+        corners = _vertex_corners(obj)
+    if not corners:
+        return None
+    matrix = _safe_world_matrix(obj)
+    xs = []
+    ys = []
+    zs = []
+    for corner in corners:
+        point = point_apply(matrix, corner)
+        xs.append(point[0])
+        ys.append(point[1])
+        zs.append(point[2])
+    return ((min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)))
+
+
+def _evaluated_snapshot(obj, context=None):
+    """宿主**求值后**的网格快照 ``{"points": [...], "polygons": 面数}``（适配层，只读）。
+
+    取的是依赖图求值结果（``evaluated_get().to_mesh()``），所以布尔修改器
+    开 / 关的差别会如实出现在顶点坐标里；``to_mesh_clear()`` 立刻归还临时网格，
+    不在场景里留任何东西。
+    """
+    if obj is None:
+        return None
+    try:
+        depsgraph = (context or bpy.context).evaluated_depsgraph_get()
+    except Exception:
+        return None
+    try:
+        depsgraph.update()
+    except Exception:
+        pass
+    evaluated = None
+    mesh = None
+    try:
+        evaluated = obj.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh()
+    except Exception:
+        return None
+    try:
+        points = [tuple(float(value) for value in vertex.co) for vertex in mesh.vertices]
+        polygons = len(mesh.polygons)
+    except Exception:
+        return None
+    finally:
+        try:
+            evaluated.to_mesh_clear()
+        except Exception:
+            pass
+    return {"points": points, "polygons": polygons}
+
+
+def _modifiers_referencing(host_obj, cutter_name):
+    """宿主上引用这颗刀具的**全部**布尔修改器（适配层，只读）。
+
+    同时覆盖 ``operand_type == 'OBJECT'`` 的 ``mod.object`` 与 ``'COLLECTION'``
+    的 ``mod.collection.objects``（集合型布尔里的成员也算被引用）。
+    """
+    found = []
+    for modifier in getattr(host_obj, "modifiers", ()) or ():
+        if getattr(modifier, "type", "") != 'BOOLEAN':
+            continue
+        if getattr(modifier, "operand_type", 'OBJECT') == 'COLLECTION':
+            collection = getattr(modifier, "collection", None)
+            if collection is None:
+                continue
+            if any(getattr(item, "name", "") == cutter_name
+                   for item in getattr(collection, "objects", ()) or ()):
+                found.append(modifier)
+        else:
+            target = getattr(modifier, "object", None)
+            if target is not None and getattr(target, "name", "") == cutter_name:
+                found.append(modifier)
+    return found
+
+
+def _object_info(obj):
+    """刀具的展示信息（适配层，只读），给合并后的预览行用。"""
+    if obj is None:
+        return {}
+    try:
+        world = _safe_world_matrix(obj)
+        loc = (float(world[3]), float(world[7]), float(world[11]))
+    except Exception:
+        loc = (0.0, 0.0, 0.0)
+    size = (0.0, 0.0, 0.0)
+    if getattr(obj, "type", "") in GEOMETRY_TYPES:
+        try:
+            _center, size = _bbox_center_size(obj, _safe_world_matrix(obj))
+        except Exception:
+            size = (0.0, 0.0, 0.0)
+    try:
+        collections = [item.name for item in obj.users_collection]
+    except Exception:
+        collections = []
+    return {
+        "loc": loc,
+        "size": size,
+        "collections": collections,
+        "hidden": bool(getattr(obj, "hide_viewport", False)),
+        "wire": getattr(obj, "display_type", "") == 'WIRE',
+        "display": getattr(obj, "display_type", "") or "",
+        "cluster": ROOT_CLUSTER_KEY,
+        "reference_count": 0,
+    }
+
+
+def prove_pair(context, cutter_name, host_name):
+    """一个（刀具, 宿主）对的**无影响证明**（适配层；只读，但保证还原修改器状态）。
+
+    做法（这也是整个功能的基石）：
+
+    1. 找出宿主上**引用这颗刀具的全部**布尔修改器；
+    2. 记下每个修改器 ``show_viewport`` 的原值；
+    3. ``try``：全部置 False -> ``depsgraph.update()`` -> 取宿主求值网格快照（禁用态）
+       -> 全部恢复 True -> 再取一次（启用态）；
+    4. ``finally``：无论成败把 ``show_viewport`` 恢复原值，再刷一次依赖图；
+    5. 逐个断言「已还原」（``restored``），并逐顶点比较两份快照。
+
+    返回普通 dict（字段见 :func:`category_of_pair` 的调用方与报告渲染）。
+    """
+    row = {
+        "cutter": cutter_name, "host": host_name, "modifiers": [],
+        "proved": False, "identical": None, "restored": None,
+        "relation": "overlap", "distance": 0.0,
+        "before_count": 0, "after_count": 0,
+        "before_polygons": 0, "after_polygons": 0,
+        "before_digest": "", "after_digest": "",
+        "max_delta": 0.0, "reason": "", "category": PROOF_UNKNOWN,
+    }
+    cutter = bpy.data.objects.get(cutter_name)
+    host = bpy.data.objects.get(host_name)
+    if cutter is None:
+        row["reason"] = "刀具已不存在（场景已变化）"
+        return row
+    if host is None:
+        row["reason"] = "宿主已不存在（场景已变化）"
+        return row
+    row["relation"], row["distance"] = aabb_relation(
+        _world_box(cutter), _world_box(host))
+    if getattr(cutter, "library", None) is not None:
+        row["reason"] = "刀具来自库链接，不擅自删"
+        return row
+    if getattr(host, "library", None) is not None:
+        row["reason"] = "宿主来自库链接，不保证能安全求值"
+        return row
+    if getattr(host, "type", "") != 'MESH':
+        row["reason"] = "宿主不是网格（{}），无法比较求值网格".format(
+            getattr(host, "type", "?"))
+        return row
+    modifiers = _modifiers_referencing(host, cutter_name)
+    if not modifiers:
+        row["reason"] = "宿主上已经没有引用它的布尔修改器（场景已变化）"
+        return row
+    row["modifiers"] = [getattr(item, "name", "?") for item in modifiers]
+    original = [(getattr(item, "name", "?"), bool(item.show_viewport))
+                for item in modifiers]
+    before = None
+    after = None
+    try:
+        for modifier in modifiers:
+            modifier.show_viewport = False
+        before = _evaluated_snapshot(host, context)
+        for modifier in modifiers:
+            modifier.show_viewport = True
+        after = _evaluated_snapshot(host, context)
+    except Exception as error:
+        row["reason"] = "证明过程出错：{}".format(error)
+        return row
+    finally:
+        for (_name, value), modifier in zip(original, modifiers):
+            try:
+                if bool(modifier.show_viewport) != value:
+                    modifier.show_viewport = value
+            except Exception:
+                pass
+        _evaluated_snapshot(host, context)
+    restored = []
+    for (_name, value), modifier in zip(original, modifiers):
+        try:
+            restored.append(bool(modifier.show_viewport) == value)
+        except Exception:
+            restored.append(False)
+    row["restored"] = bool(restored) and all(restored)
+    if before is None or after is None:
+        row["reason"] = "取不到宿主求值网格（可能不是网格或依赖图不可用）"
+        return row
+    comparison = compare_snapshots(before, after)
+    row.update({
+        "proved": True,
+        "identical": bool(comparison["identical"]),
+        "before_count": comparison["before_count"],
+        "after_count": comparison["after_count"],
+        "before_polygons": comparison["before_polygons"],
+        "after_polygons": comparison["after_polygons"],
+        "before_digest": comparison["before_digest"],
+        "after_digest": comparison["after_digest"],
+        "max_delta": comparison["max_delta"],
+        "reason": comparison["reason"],
+    })
+    row["category"] = category_of_pair(row["relation"], row)
+    return row
+
+
+def prove_ineffective_cutters(context=None, result=None, only_names=None):
+    """对**全部 B 档**（被布尔引用的刀具）逐个（刀具, 宿主）做无影响证明（适配层）。
+
+    ``only_names`` 只给执行阶段用：预览可能开着很久，执行前只重新证明**这一次
+    真要删的那几颗**，而不是把全场景再证明一遍。
+
+    返回 ``{"pairs", "cutters", "counts", "limit", "skipped_pairs", "elapsed",
+    "restored"}``，全部是普通数据（可以进报告、可以被纯函数合并）。
+    """
+    context = context or bpy.context
+    result = result or {}
+    references = result.get("references") or {}
+    wanted = None if only_names is None else set(name for name in only_names if name)
+    limit = max(int(PROOF_PAIR_LIMIT), 0)
+    started = time.time()
+
+    descriptors = []
+    infos = {}
+    for cutter_name in sorted(references):
+        if wanted is not None and cutter_name not in wanted:
+            continue
+        cutter = bpy.data.objects.get(cutter_name)
+        infos[cutter_name] = _object_info(cutter)
+        hosts = sorted(set(entry.get("host") for entry in references[cutter_name] or ()
+                           if entry.get("host")))
+        for host_name in hosts:
+            relation, span = aabb_relation(_world_box(cutter),
+                                           _world_box(bpy.data.objects.get(host_name)))
+            descriptors.append({"cutter": cutter_name, "host": host_name,
+                                "relation": relation, "distance": span})
+    # 先证明「包围盒相交」的对（信息价值最高：它们才可能 affects），再证明 far；
+    # 排序键完全确定，保证同一场景两次扫描的结论顺序一致。
+    descriptors.sort(key=lambda item: (0 if item["relation"] != "far" else 1,
+                                       item["host"], item["cutter"]))
+
+    pairs = []
+    for index, descriptor in enumerate(descriptors):
+        if index >= limit:
+            pairs.append({
+                "cutter": descriptor["cutter"], "host": descriptor["host"],
+                "modifiers": [], "proved": False, "identical": None,
+                "restored": None, "relation": descriptor["relation"],
+                "distance": descriptor["distance"], "before_count": 0,
+                "after_count": 0, "before_polygons": 0, "after_polygons": 0,
+                "before_digest": "", "after_digest": "", "max_delta": 0.0,
+                "category": PROOF_UNKNOWN,
+                "reason": "超过本次证明上限（{} 对）未证明".format(limit),
+            })
+            continue
+        pairs.append(prove_pair(context, descriptor["cutter"], descriptor["host"]))
+
+    grouped = {}
+    for pair in pairs:
+        grouped.setdefault(pair["cutter"], []).append(pair)
+    cutters = []
+    for name in sorted(grouped):
+        group = grouped[name]
+        category = combine_pair_categories([pair.get("category") for pair in group])
+        info = infos.get(name) or {}
+        info["reference_count"] = len(references.get(name) or ()) or len(group)
+        cutters.append({
+            "cutter": name,
+            "category": category,
+            "cleanable": category_is_cleanable(category),
+            "hosts": sorted(set(pair.get("host") for pair in group if pair.get("host"))),
+            "modifiers": sorted(set(modifier for pair in group
+                                    for modifier in (pair.get("modifiers") or ()))),
+            "distance": min([float(pair.get("distance") or 0.0) for pair in group] or [0.0]),
+            "snapshot": snapshot_text(group),
+            "reason": cutter_proof_reason(category, group),
+            "pairs": group,
+            "info": info,
+            "restored": all(pair.get("restored") is not False for pair in group),
+        })
+    return {
+        "pairs": pairs,
+        "cutters": cutters,
+        "limit": limit,
+        "skipped_pairs": max(len(descriptors) - limit, 0),
+        "elapsed": time.time() - started,
+        "restored": all(pair.get("restored") is not False for pair in pairs),
+        "counts": proof_counts(pairs),
+    }
 
 
 def _host_block_reason(host):
@@ -2500,7 +3554,10 @@ class HHZ_OT_apply_boolean_and_delete_cutters(bpy.types.Operator):
 
 
 class HHZ_PT_stray(bpy.types.Panel):
-    """N 面板 ▸ 场景维护：两个并列按钮（2.25.0 扫描清理 + 2.26.0 应用布尔并删刀具）。
+    """N 面板 ▸ 场景维护：**两个**并列按钮（2.25.0 扫描清理 + 2.26.0 应用布尔并删刀具）。
+
+    2.27.0 把「清理无效刀具（远离宿主 / 未作用在表面）」**并进**第一个按钮，
+    面板仍然只有两个按钮（不新增第三个、不新增面板）。
 
     顶层面板（不用 ``bl_parent_id``）：侧栏 N 面板不保证绘制子面板。
     """
@@ -2520,6 +3577,7 @@ class HHZ_PT_stray(bpy.types.Panel):
             layout = self.layout
             buttons = layout.column(align=True)
             buttons.operator("hhz.scan_stray_blocks", icon='VIEWZOOM')
+            buttons.label(text="扫描游离体块与被布尔引用的无效刀具；只清理已证明对宿主无影响的对象；不烘焙、不改宿主网格；会先备份")
             buttons.operator("hhz.apply_boolean_and_delete_cutters", icon='TRASH')
             buttons.label(text="只会处理你勾选的 B 档刀具；会先应用宿主布尔再删；会先备份")
             result = LAST_SCAN
@@ -2533,6 +3591,11 @@ class HHZ_PT_stray(bpy.types.Panel):
             layout.label(text="布尔保护 {}  需人工 {}  无法归属 {}".format(
                 counters["protected"], counters["manual"], counters["unknown"]),
                 icon='INFO')
+            counts = (result.get("proof") or {}).get("counts") or {}
+            if counts:
+                layout.label(text="已证明无效的刀具 {} 颗（far {} / no_effect {}）".format(
+                    counts.get("candidates", 0), counts.get(PROOF_FAR, 0),
+                    counts.get(PROOF_NO_EFFECT, 0)), icon='CHECKMARK')
             if counters["candidates"]:
                 layout.label(text="有 {} 个安全候选：点上面的按钮，在预览里勾选确认".format(
                     counters["candidates"]), icon='CHECKMARK')

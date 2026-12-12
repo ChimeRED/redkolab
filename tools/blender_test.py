@@ -11175,6 +11175,34 @@ def test_stray_scale(module):
           counters["empty_boolean"])
     check(counters["hidden"] == 278, "隐藏对象 = 278", counters["hidden"])
     check(counters["wire"] == 515, "WIRE 对象 = 515", counters["wire"])
+    check("proof" not in result,
+          "默认扫描（prove_ineffective=False）不做无影响证明，一个修改器都不碰")
+
+    # ---- 2.27.0：合并进来的无影响证明在这份 3481 对象场景上真的跑一次 ----
+    # 只挑 1 颗刀具（ZML_Cutter.134，唯一宿主 立方体.1523），成本可控：
+    # 2 次依赖图求值 + 两次宿主求值网格快照。
+    modifiers_before_proof = _modifier_state()
+    proof = stray.prove_ineffective_cutters(
+        bpy.context, result, only_names=["ZML_Cutter.134"])
+    proof_counts = proof.get("counts") or {}
+    check(proof_counts.get("pairs") == 1,
+          "巨场景上只证明指定的那 1 对（刀具 x 宿主）", proof_counts.get("pairs"))
+    check(proof.get("restored") is True,
+          "巨场景上证明完把修改器状态如实还原", proof.get("restored"))
+    giant_row = (proof.get("cutters") or [{}])[0]
+    check(giant_row.get("cutter") == "ZML_Cutter.134",
+          "证明的刀具就是 ZML_Cutter.134", giant_row.get("cutter"))
+    check(giant_row.get("category") in (stray.PROOF_FAR, stray.PROOF_NO_EFFECT,
+                                        stray.PROOF_AFFECTS, stray.PROOF_ENCLOSES,
+                                        stray.PROOF_UNKNOWN),
+          "类别是约定的 5 种之一", giant_row.get("category"))
+    check(bool(giant_row.get("proved") is True or giant_row.get("hosts")),
+          "证明结果里有宿主与结论", sorted(giant_row))
+    check(giant_row.get("snapshot") in (stray.SNAPSHOT_SAME, stray.SNAPSHOT_DIFF,
+                                        stray.SNAPSHOT_UNTESTED),
+          "快照对比结果是三态之一", giant_row.get("snapshot"))
+    check(_modifier_state() == modifiers_before_proof,
+          "巨场景上证明之后 show_viewport 与之前逐个相同")
 
     # ---- 9 个具名样本 ----
     verdicts = result["verdicts"]
@@ -11310,7 +11338,11 @@ def test_stray_cleanup(module):
 
     operator_class = stray.HHZ_OT_scan_stray_blocks
     stub = _stray_operator_stub(module, operator_class)
-    done = stray.perform_cleanup(bpy.context, stub)
+    # 2.27.0：这里显式 prove=False —— 这份合成场景有 481 颗被引用的刀具，
+    # 逐对证明（每对 2 次依赖图求值）会把整条矩阵拖成分钟级。合并链路与
+    # 「重新证明」的完整行为由 test_stray_ineffective 的小夹具覆盖；
+    # 这份巨场景只负责守住 2.25.0 的 A 档清理行为不变。
+    done = stray.perform_cleanup(bpy.context, stub, prove=False)
     check(done is True, "清理流程跑完（返回 True）", done)
     check(stub.reports and any("已删除" in message for _level, message in stub.reports),
           "清理结果如实报告了删除数量", [message for _level, message in stub.reports][:3])
@@ -11984,6 +12016,576 @@ def test_stray_reports(module):
     check(not os.path.isdir(root), "报告用例的临时沙箱已清理")
 
 
+# ============ 2.27.0：无效刀具的无影响证明（并入「扫描并清理游离体块」）============
+
+INEFFECT_STATE = {}
+
+
+def _stray_shell_mesh(name, outer=5.0, inner=3.0):
+    """空心壳网格（外盒 + 反向内盒）：有内部空腔，用来造「布尔无效果」的宿主。"""
+    mesh = bpy.data.meshes.new(name)
+    o, i = outer, inner
+    verts = [(-o, -o, -o), (o, -o, -o), (o, o, -o), (-o, o, -o),
+             (-o, -o, o), (o, -o, o), (o, o, o), (-o, o, o),
+             (-i, -i, -i), (i, -i, -i), (i, i, -i), (-i, i, -i),
+             (-i, -i, i), (i, -i, i), (i, i, i), (-i, i, i)]
+    faces = [(0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1),
+             (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0),
+             # 内盒六个面全部反向 -> 挖出一个封闭空腔
+             (8, 11, 10, 9), (12, 13, 14, 15), (8, 9, 13, 12),
+             (9, 10, 14, 13), (10, 11, 15, 14), (11, 8, 12, 15)]
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    return mesh
+
+
+def _stray_build_ineffective_fixture():
+    """2.27.0 夹具：far / no_effect / affects / encloses / 多宿主 + 一个 A 档游离体块。
+
+    * ``CutterFar``：宿主在原点、刀具在 500 单位外 -> AABB 不相交 -> ``far``；
+    * ``CutterCavity``：空心壳宿主的**内部空腔**里 -> AABB 相交但布尔无效果 -> ``no_effect``；
+    * ``CutterCut``：真切到宿主 -> ``affects``；
+    * ``CutterEnclose``：包围盒完全包住宿主 -> ``encloses``（危险，只报告）；
+    * ``CutterMulti``：两台宿主，一台有影响一台无影响 -> 整体 ``affects``；
+    * ``StrayHidden``：A 档游离体块（隐藏 + 远离同组主体 + 无任何引用）。
+    """
+    reset_scene()
+    for collection in list(bpy.data.collections):
+        try:
+            bpy.data.collections.remove(collection)
+        except Exception:
+            pass
+    master = bpy.context.scene.collection
+
+    def group(name):
+        collection = bpy.data.collections.new(name)
+        master.children.link(collection)
+        return collection
+
+    hosts = group("IneffHosts")
+    cutters = group("IneffCutters")
+    stray_group = group("StrayGroup")
+
+    def cube(name, collection, location, size, wire=False):
+        return _stray_mesh(name, collection, location, (size, size, size), wire=wire)
+
+    def boolean(host, cutter, name):
+        modifier = host.modifiers.new(name=name, type='BOOLEAN')
+        modifier.object = cutter
+        modifier.operation = 'DIFFERENCE'
+        return modifier
+
+    # 1) far：宿主在原点，刀具在 500 单位外
+    host_far = cube("IneffHostFar", hosts, (0.0, 0.0, 0.0), 4.0)
+    cutter_far = cube("IneffCutterFar", cutters, (500.0, 0.0, 0.0), 2.0, wire=True)
+    boolean(host_far, cutter_far, "IneffBoolFar")
+
+    # 2) no_effect：空心壳宿主 + 空腔里的刀具（AABB 相交，布尔无效果）
+    host_cavity = bpy.data.objects.new("IneffHostCavity",
+                                       _stray_shell_mesh("IneffShellMesh"))
+    host_cavity.location = (200.0, 0.0, 0.0)
+    hosts.objects.link(host_cavity)
+    cutter_cavity = cube("IneffCutterCavity", cutters, (200.0, 0.0, 0.0), 2.0, wire=True)
+    boolean(host_cavity, cutter_cavity, "IneffBoolCavity")
+
+    # 3) affects：真切到宿主
+    host_cut = cube("IneffHostCut", hosts, (400.0, 0.0, 0.0), 4.0)
+    cutter_cut = cube("IneffCutterCut", cutters, (401.5, 0.0, 0.0), 2.0, wire=True)
+    boolean(host_cut, cutter_cut, "IneffBoolCut")
+
+    # 4) encloses：刀具完全包住宿主
+    host_encloses = cube("IneffHostEnclose", hosts, (600.0, 0.0, 0.0), 2.0)
+    cutter_encloses = cube("IneffCutterEnclose", cutters, (600.0, 0.0, 0.0), 10.0,
+                           wire=True)
+    boolean(host_encloses, cutter_encloses, "IneffBoolEnclose")
+
+    # 5) 多宿主：一台有影响（A）、一台完全无影响（B）
+    host_multi_a = cube("IneffHostMultiA", hosts, (800.0, 0.0, 0.0), 4.0)
+    host_multi_b = cube("IneffHostMultiB", hosts, (2000.0, 0.0, 0.0), 4.0)
+    cutter_multi = cube("IneffCutterMulti", cutters, (801.5, 0.0, 0.0), 2.0, wire=True)
+    boolean(host_multi_a, cutter_multi, "IneffBoolMultiA")
+    boolean(host_multi_b, cutter_multi, "IneffBoolMultiB")
+
+    # 6) A 档游离体块：同组 4 个陪衬在原点附近，它隐藏 + 飞到 3000 外 + 无引用
+    for index in range(4):
+        cube("StrayNear{}".format(index), stray_group, (index * 0.5, 0.0, 0.0), 2.0)
+    stray_hidden = cube("StrayHidden", stray_group, (3000.0, 0.0, 0.0), 2.0, wire=True)
+    # 用 hide_set（视口临时隐藏）而不是 hide_viewport：后者会让物体退出依赖图求值，
+    # matrix_world 停在单位矩阵上（实测 4.0.2 / 5.2.2），位置就不可信了。
+    try:
+        stray_hidden.hide_set(True)
+    except Exception:
+        stray_hidden.hide_viewport = True
+
+    bpy.context.view_layer.update()
+    return {
+        "master": master, "hosts": hosts, "cutters": cutters,
+        "stray_group": stray_group,
+        "host_far": host_far, "host_cavity": host_cavity,
+        "host_cut": host_cut, "host_encloses": host_encloses,
+        "host_multi_a": host_multi_a, "host_multi_b": host_multi_b,
+        "stray_hidden": stray_hidden,
+    }
+
+
+def _modifier_state():
+    """全场景修改器的 ``show_viewport`` 状态（证明必须还原它）。"""
+    state = {}
+    for obj in bpy.data.objects:
+        for modifier in getattr(obj, "modifiers", ()) or ():
+            state[(obj.name, modifier.name)] = bool(modifier.show_viewport)
+    return state
+
+
+def _evaluated_signature(obj):
+    """宿主求值网格的签名：``(顶点数, 面数, 顶点摘要)``。"""
+    stray = INEFFECT_STATE.get("stray")
+    snapshot = stray._evaluated_snapshot(obj) if stray else None
+    if snapshot is None:
+        return None
+    return (len(snapshot["points"]), snapshot["polygons"],
+            stray.vertex_digest(snapshot["points"]))
+
+
+def test_stray_ineffective(module):
+    """2.27.0：无影响证明（纯函数 + 真机四类 + 合并候选 + 删了宿主不变）。"""
+    section("场景维护：无效刀具无影响证明（far / no_effect / affects / encloses / 多宿主）")
+    stray = module.stray
+    INEFFECT_STATE["stray"] = stray
+    source = source_of(module, "stray.py")
+
+    # ---- ① 纯函数：AABB 关系 ----
+    box_a = stray.aabb_of((0.0, 0.0, 0.0), (2.0, 2.0, 2.0))
+    box_far = stray.aabb_of((10.0, 0.0, 0.0), (2.0, 2.0, 2.0))
+    box_overlap = stray.aabb_of((1.0, 0.0, 0.0), (2.0, 2.0, 2.0))
+    box_big = stray.aabb_of((0.0, 0.0, 0.0), (20.0, 20.0, 20.0))
+    check(box_a == ((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)),
+          "aabb_of：中心 0 尺寸 2 -> (±1, ±1, ±1)", box_a)
+    check(not stray.aabb_intersects(box_a, box_far), "相隔 10 单位的两个盒子不相交")
+    check(stray.aabb_intersects(box_a, box_overlap), "错开 1 单位的两个盒子相交")
+    check(stray.aabb_distance(box_a, box_far) == 8.0,
+          "不相交时返回最近距离 8", stray.aabb_distance(box_a, box_far))
+    check(stray.aabb_distance(box_a, box_overlap) == 0.0, "相交时距离为 0")
+    check(stray.aabb_contains(box_big, box_a), "大盒子完全包住小盒子")
+    check(not stray.aabb_contains(box_a, box_big), "小盒子包不住大盒子")
+    check(stray.aabb_contains(box_a, box_a), "自己包住自己（边界算包住）")
+    check(stray.aabb_relation(box_far, box_a) == ("far", 8.0),
+          "关系判成 far 且带距离", stray.aabb_relation(box_far, box_a))
+    check(stray.aabb_relation(box_big, box_a)[0] == "encloses",
+          "刀具包住宿主 -> encloses（危险类）")
+    check(stray.aabb_relation(box_overlap, box_a)[0] == "overlap",
+          "既不相离也不包住 -> overlap")
+    check(stray.aabb_relation(None, box_a)[0] == "overlap",
+          "拿不到包围盒时保守地当 overlap（绝不会误判 far）")
+
+    # ---- ② 纯函数：顶点快照比较（容差 / 顺序 / 数量 / 面数）----
+    base = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+    same = {"points": list(base), "polygons": 4}
+    check(stray.compare_snapshots(same, same)["identical"],
+          "同一份快照逐项比较完全一致")
+    noise = {"points": [(0.0, 0.0, 0.0), (1.0000001, 0.0, 0.0), (0.0, 1.0, 0.0)],
+             "polygons": 4}
+    check(stray.compare_snapshots(same, noise)["identical"],
+          "1e-7 的浮点噪声在 1e-6 容差内，仍然算一致",
+          stray.compare_snapshots(same, noise))
+    mover = {"points": [(0.01, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+             "polygons": 4}
+    check(not stray.compare_snapshots(same, mover)["identical"],
+          "顶点挪了 0.01 -> 判成不一致", stray.compare_snapshots(same, mover)["reason"])
+    shuffled = {"points": [base[2], base[0], base[1]], "polygons": 4}
+    check(stray.compare_snapshots(same, shuffled)["identical"],
+          "布尔求解器重排顶点编号后仍然判成一致（先排序再逐项比）")
+    fewer = {"points": base[:2], "polygons": 4}
+    check(not stray.compare_snapshots(same, fewer)["identical"],
+          "顶点数不同 -> 不一致", stray.compare_snapshots(same, fewer)["reason"])
+    other_faces = {"points": list(base), "polygons": 9}
+    check(not stray.compare_snapshots(same, other_faces)["identical"],
+          "面数不同 -> 不一致（宁可多保护）")
+    comparison = stray.compare_snapshots(same, same)
+    check(comparison["before_digest"] == comparison["after_digest"]
+          and len(comparison["before_digest"]) == 16,
+          "一致性摘要相同且是 16 位十六进制", comparison["before_digest"])
+    check(comparison["max_delta"] == 0.0, "完全一致时最大偏差 = 0", comparison["max_delta"])
+
+    # ---- ③ 纯函数：类别合成（多宿主取最保守）----
+    good = {"proved": True, "identical": True}
+    bad = {"proved": True, "identical": False}
+    broken = {"proved": False, "identical": None}
+    check(stray.category_of_pair("far", good) == stray.PROOF_FAR,
+          "无影响 + AABB 不相交 -> far")
+    check(stray.category_of_pair("overlap", good) == stray.PROOF_NO_EFFECT,
+          "无影响 + AABB 相交 -> no_effect")
+    check(stray.category_of_pair("overlap", bad) == stray.PROOF_AFFECTS,
+          "有影响 -> affects")
+    check(stray.category_of_pair("encloses", good) == stray.PROOF_ENCLOSES,
+          "包住宿主 -> encloses（即使实测一致也不清理）")
+    check(stray.category_of_pair("far", broken) == stray.PROOF_UNKNOWN,
+          "没证明完 -> unknown")
+    check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_FAR])
+          == stray.PROOF_FAR, "全部宿主 far -> 刀具整体 far")
+    check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_NO_EFFECT])
+          == stray.PROOF_NO_EFFECT, "far + no_effect -> 整体 no_effect（都能清理）")
+    check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_AFFECTS])
+          == stray.PROOF_AFFECTS, "多宿主里有一台有影响 -> 整体 affects（不清理）")
+    check(stray.combine_pair_categories([stray.PROOF_FAR, stray.PROOF_UNKNOWN])
+          == stray.PROOF_UNKNOWN, "有一台没证明完 -> 整体 unknown（不清理）")
+    check(stray.combine_pair_categories([]) == stray.PROOF_UNKNOWN,
+          "空列表保守地判 unknown")
+    check(stray.category_is_cleanable(stray.PROOF_FAR)
+          and stray.category_is_cleanable(stray.PROOF_NO_EFFECT),
+          "far / no_effect 可以清理")
+    check(not any(stray.category_is_cleanable(kind)
+                  for kind in (stray.PROOF_AFFECTS, stray.PROOF_ENCLOSES,
+                               stray.PROOF_UNKNOWN)),
+          "affects / encloses / unknown 一律不清理")
+    check(stray.PROOF_TOLERANCE == 1e-6, "顶点比较容差就是 1e-6", stray.PROOF_TOLERANCE)
+    check(int(stray.PROOF_PAIR_LIMIT) > 0,
+          "证明对数有上限（超出的标 unknown 且不清理）", stray.PROOF_PAIR_LIMIT)
+    for name in ("aabb_of", "aabb_intersects", "aabb_contains", "aabb_distance",
+                 "aabb_relation", "sorted_points", "vertex_digest",
+                 "compare_snapshots", "category_of_pair", "combine_pair_categories",
+                 "category_is_cleanable", "snapshot_text", "proof_counts",
+                 "cutter_proof_reason", "merge_proof_into_result",
+                 "proof_report_sections"):
+        check(name in stray.PURE_API, "纯函数清单里有 {}".format(name))
+
+    # ---- ④ 真机：建夹具并跑一次带证明的扫描 ----
+    fixture = _stray_build_ineffective_fixture()
+    group = tempfile.mkdtemp(prefix="hhz_ineffective_")
+    target = os.path.join(group, "ineffective.blend")
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=target)
+        check(os.path.isfile(target), "夹具场景已保存（备份要落点）", target)
+    except Exception as error:
+        check(False, "夹具场景保存失败", error)
+        return
+
+    modifiers_before = _modifier_state()
+    result = stray.scan(bpy.context, prove_ineffective=True)
+    proof = result.get("proof") or {}
+    counts = proof.get("counts") or {}
+    by_cutter = {}
+    for row in proof.get("cutters") or ():
+        by_cutter[row["cutter"]] = row
+
+    check(bool(proof), "扫描结果里带着无影响证明的数据")
+    check(counts.get("pairs") == 6,
+          "证明对 = 6（5 颗刀具：far 1 + 腔体 1 + 切到 1 + 包住 1 + 多宿主 2）",
+          counts.get("pairs"))
+    check(counts.get("proved") == 6, "6 对全部证明完成", counts.get("proved"))
+    check(counts.get("restored") == 6,
+          "6 对的修改器状态全部如实还原（restored）", counts.get("restored"))
+    check(counts.get(stray.PROOF_FAR) == 2,
+          "far 类 2 对（远处那把 + 多宿主里远处那台）",
+          counts.get(stray.PROOF_FAR))
+    check(counts.get(stray.PROOF_NO_EFFECT) == 1, "no_effect 类 1 对（空腔里那把）",
+          counts.get(stray.PROOF_NO_EFFECT))
+    check(counts.get(stray.PROOF_AFFECTS) == 2,
+          "affects 类 2 对（真切到宿主 + 多宿主里切到的那台）",
+          counts.get(stray.PROOF_AFFECTS))
+    check(counts.get(stray.PROOF_ENCLOSES) == 1, "encloses 类 1 对（包住宿主那把）",
+          counts.get(stray.PROOF_ENCLOSES))
+    check(counts.get(stray.PROOF_UNKNOWN) == 0, "unknown 类 0 对", counts.get(stray.PROOF_UNKNOWN))
+    check(proof.get("restored") is True, "整批证明的 restored 汇总为 True")
+    check(by_cutter.get("IneffCutterFar", {}).get("category") == stray.PROOF_FAR,
+          "IneffCutterFar 判成 far", by_cutter.get("IneffCutterFar", {}).get("category"))
+    check(by_cutter.get("IneffCutterCavity", {}).get("category") == stray.PROOF_NO_EFFECT,
+          "IneffCutterCavity 判成 no_effect（AABB 相交但布尔无效果）",
+          by_cutter.get("IneffCutterCavity", {}).get("category"))
+    check(by_cutter.get("IneffCutterCut", {}).get("category") == stray.PROOF_AFFECTS,
+          "IneffCutterCut 判成 affects（真切到宿主）",
+          by_cutter.get("IneffCutterCut", {}).get("category"))
+    check(by_cutter.get("IneffCutterEnclose", {}).get("category") == stray.PROOF_ENCLOSES,
+          "IneffCutterEnclose 判成 encloses（危险，只报告）",
+          by_cutter.get("IneffCutterEnclose", {}).get("category"))
+    check(by_cutter.get("IneffCutterMulti", {}).get("category") == stray.PROOF_AFFECTS,
+          "多宿主（一台有影响）判成 affects，刀具整体不清理",
+          by_cutter.get("IneffCutterMulti", {}).get("category"))
+    for name in ("IneffCutterFar", "IneffCutterCavity"):
+        check(by_cutter.get(name, {}).get("cleanable") is True,
+              "{} 可清理".format(name))
+    for name in ("IneffCutterCut", "IneffCutterEnclose", "IneffCutterMulti"):
+        check(by_cutter.get(name, {}).get("cleanable") is False,
+              "{} 不可清理".format(name))
+    check(by_cutter.get("IneffCutterFar", {}).get("snapshot") == stray.SNAPSHOT_SAME,
+          "far 那把的宿主顶点快照对比结果是「一致」",
+          by_cutter.get("IneffCutterFar", {}).get("snapshot"))
+    check(by_cutter.get("IneffCutterCut", {}).get("snapshot") == stray.SNAPSHOT_DIFF,
+          "affects 那把的宿主顶点快照对比结果是「不同」",
+          by_cutter.get("IneffCutterCut", {}).get("snapshot"))
+    far_row = by_cutter.get("IneffCutterFar", {})
+    check(abs(float(far_row.get("distance") or 0.0) - 497.0) < 1e-6,
+          "far 那把到宿主的距离 = 497（500 - 3）", far_row.get("distance"))
+
+    # ---- ⑤ 精确证明的原始数字（顶点数 / 摘要 / 逐项比较）----
+    far_pair = (far_row.get("pairs") or [{}])[0]
+    check(far_pair.get("before_count") == 8 and far_pair.get("after_count") == 8,
+          "far：禁用布尔时宿主 8 个顶点，启用时也是 8 个",
+          (far_pair.get("before_count"), far_pair.get("after_count")))
+    check(far_pair.get("identical") is True
+          and far_pair.get("before_digest") == far_pair.get("after_digest"),
+          "far：两次快照摘要相同（证明无影响）",
+          (far_pair.get("before_digest"), far_pair.get("after_digest")))
+    cavity_row = by_cutter.get("IneffCutterCavity", {})
+    cavity_pair = (cavity_row.get("pairs") or [{}])[0]
+    check(cavity_pair.get("before_count") == 16 and cavity_pair.get("after_count") == 16,
+          "no_effect：空心壳宿主两次都是 16 个顶点",
+          (cavity_pair.get("before_count"), cavity_pair.get("after_count")))
+    check(cavity_pair.get("identical") is True,
+          "no_effect：腔体里的刀具对宿主确实没有影响（实测一致）")
+    cut_row = by_cutter.get("IneffCutterCut", {})
+    cut_pair = (cut_row.get("pairs") or [{}])[0]
+    check(cut_pair.get("before_count") != cut_pair.get("after_count"),
+          "affects：两次顶点数不同（{} vs {}），判据真的抓到了形状变化".format(
+              cut_pair.get("before_count"), cut_pair.get("after_count")),
+          (cut_pair.get("before_count"), cut_pair.get("after_count")))
+    check(cut_pair.get("identical") is False, "affects：快照不一致")
+    check(cut_pair.get("max_delta") == 0.0 or cut_pair.get("max_delta") > 0.0,
+          "affects：记录了最大偏差字段", cut_pair.get("max_delta"))
+
+    # ---- ⑥ 合并候选：A 档 + far / no_effect 进同一份候选 ----
+    candidates = list(result.get("candidates") or ())
+    check("StrayHidden" in candidates, "A 档游离体块进了安全候选", candidates)
+    check("IneffCutterFar" in candidates, "far 类刀具并入了同一份安全候选", candidates)
+    check("IneffCutterCavity" in candidates, "no_effect 类刀具也并入了同一份安全候选", candidates)
+    for name in ("IneffCutterCut", "IneffCutterEnclose", "IneffCutterMulti"):
+        check(name not in candidates, "{} 不在候选里（不可勾选、绝不删除）".format(name))
+    check(result["counters"].get("ineffective_candidates") == 2,
+          "统计里写明「并入的无影响刀具 = 2 颗」",
+          result["counters"].get("ineffective_candidates"))
+    check(result["counters"].get("candidates") == len(candidates),
+          "统计里的候选数 = 实际候选数",
+          (result["counters"].get("candidates"), len(candidates)))
+
+    # ---- ⑦ 同一张预览表：两列（类别 / 宿主顶点快照）----
+    rows = dict((row["name"], row) for row in stray.preview_rows(result, limit=500))
+    check(rows.get("StrayHidden", {}).get("category") == stray.CATEGORY_STRAY,
+          "A 档游离体块在「类别」列里显示 A 类游离",
+          rows.get("StrayHidden", {}).get("category"))
+    check(rows.get("IneffCutterFar", {}).get("category") == stray.PROOF_FAR,
+          "far 类刀具在「类别」列里显示 far")
+    check(rows.get("IneffCutterCavity", {}).get("category") == stray.PROOF_NO_EFFECT,
+          "no_effect 类刀具在「类别」列里显示 no_effect")
+    check(rows.get("IneffCutterCut", {}).get("category") == stray.PROOF_AFFECTS,
+          "affects 类刀具在「类别」列里显示 affects")
+    check(rows.get("IneffCutterEnclose", {}).get("category") == stray.PROOF_ENCLOSES,
+          "encloses 类刀具在「类别」列里显示 encloses")
+    check(rows.get("IneffCutterFar", {}).get("snapshot") == stray.SNAPSHOT_SAME,
+          "「宿主顶点快照」列显示一致")
+    check(rows.get("IneffCutterCut", {}).get("snapshot") == stray.SNAPSHOT_DIFF,
+          "affects 的「宿主顶点快照」列显示不同")
+    check(rows.get("IneffCutterFar", {}).get("deletable") is True
+          and rows.get("IneffCutterCut", {}).get("deletable") is False,
+          "同一张表里 far 可删、affects 不可删")
+    check(rows.get("StrayHidden", {}).get("proof_distance") is not None,
+          "每一行都带「到宿主的距离」字段（A 档为 0）")
+    check(all(row["category"] in (stray.CATEGORY_STRAY, stray.CATEGORY_NONE,
+                                  stray.PROOF_FAR, stray.PROOF_NO_EFFECT,
+                                  stray.PROOF_AFFECTS, stray.PROOF_ENCLOSES,
+                                  stray.PROOF_UNKNOWN) for row in rows.values()),
+          "类别列只会出现约定的 6 种取值",
+          sorted(set(row["category"] for row in rows.values())))
+
+    # ---- ⑧ 证明过程必须还原修改器状态 ----
+    check(_modifier_state() == modifiers_before,
+          "扫描 / 证明之后，全场景修改器的 show_viewport 与之前逐个相同")
+    check(by_cutter.get("IneffCutterCavity", {}).get("restored") is True,
+          "腔体那把的修改器状态已还原")
+
+    # ---- ⑨ 未勾选确认 -> 零改动（此刻候选还在，勾选提示才有意义）----
+    confirm_stub = _stray_operator_stub(module, stray.HHZ_OT_scan_stray_blocks)
+    confirm_stub.show_preview = False
+    confirm_stub.confirmed = False
+    objects_before = len(bpy.data.objects)
+    result_again = stray.HHZ_OT_scan_stray_blocks.execute(confirm_stub, bpy.context)
+    check(result_again == {'FINISHED'},
+          "没勾「执行安全清理」时 execute 返回 FINISHED", result_again)
+    check(len(bpy.data.objects) == objects_before,
+          "没勾确认 -> 场景对象数一个都没少",
+          (objects_before, len(bpy.data.objects)))
+    check(bpy.data.objects.get("StrayHidden") is not None
+          and bpy.data.objects.get("IneffCutterFar") is not None,
+          "没勾确认 -> A 档与无效刀具都还在")
+    check(any("勾选" in message for _level, message in confirm_stub.reports),
+          "如实提示「勾选确认才会删除」",
+          [message for _level, message in confirm_stub.reports][:2])
+    check(any("安全候选" in message for _level, message in confirm_stub.reports),
+          "状态栏报出了候选数量",
+          [message for _level, message in confirm_stub.reports][:2])
+
+    # ---- ⑩ 上限：超过 PROOF_PAIR_LIMIT 的对标 unknown 且不清理 ----
+    original_limit = stray.PROOF_PAIR_LIMIT
+    try:
+        stray.PROOF_PAIR_LIMIT = 2
+        limited = stray.scan(bpy.context, prove_ineffective=True)
+        limited_counts = (limited.get("proof") or {}).get("counts") or {}
+        check(limited_counts.get("pairs") == 6,
+              "上限压低后仍然统计到全部 6 对", limited_counts.get("pairs"))
+        check(limited_counts.get("proved") == 2,
+              "只有 2 对被真正证明（上限 = 2）", limited_counts.get("proved"))
+        check(limited_counts.get(stray.PROOF_UNKNOWN) == 4,
+              "剩下 4 对标 unknown", limited_counts.get(stray.PROOF_UNKNOWN))
+        check((limited.get("proof") or {}).get("skipped_pairs") == 4,
+              "记录里写明 4 对因上限没证明")
+        limited_candidates = list(limited.get("candidates") or ())
+        check(len(limited_candidates) < len(candidates),
+              "上限压低后候选变少（未证明 = 不清理）",
+              (len(limited_candidates), len(candidates)))
+        check("IneffCutterCut" not in limited_candidates,
+              "有影响的那把永远不在候选里")
+        check("IneffCutterEnclose" not in limited_candidates,
+              "包住宿主的那把永远不在候选里")
+    finally:
+        stray.PROOF_PAIR_LIMIT = original_limit
+    check(stray.PROOF_PAIR_LIMIT == original_limit,
+          "证明上限已恢复成默认值", stray.PROOF_PAIR_LIMIT)
+
+    # ---- ⑩ 核心：一次「执行安全清理」同时删 A 档与无效刀具，宿主顶点快照完全一致 ----
+    result = stray.scan(bpy.context, prove_ineffective=True)
+    checks_before = {}
+    for name in ("IneffHostFar", "IneffHostCavity"):
+        obj = bpy.data.objects.get(name)
+        checks_before[name] = _evaluated_signature(obj)
+    cut_host_before = _evaluated_signature(bpy.data.objects["IneffHostCut"])
+    objects_before = len(bpy.data.objects)
+    modifiers_before_cleanup = _modifier_state()
+
+    stub = _stray_operator_stub(module, stray.HHZ_OT_scan_stray_blocks)
+    done = stray.perform_cleanup(bpy.context, stub)
+    check(done is True, "合并后的清理流程跑完（返回 True）", done)
+    check(bpy.data.objects.get("StrayHidden") is None,
+          "A 档游离体块被删（2.25.0 的行为没变）")
+    check(bpy.data.objects.get("IneffCutterFar") is None, "far 类刀具被删")
+    check(bpy.data.objects.get("IneffCutterCavity") is None, "no_effect 类刀具被删")
+    for name in ("IneffCutterCut", "IneffCutterEnclose", "IneffCutterMulti"):
+        check(bpy.data.objects.get(name) is not None,
+              "{} 仍在场景里（有影响 / 危险 / 多宿主未全部无影响）".format(name))
+    check(len(bpy.data.objects) == objects_before - 3,
+          "场景对象数正好 -3（1 个 A 档 + 2 把无效刀具）",
+          (objects_before, len(bpy.data.objects)))
+
+    for name, signature in checks_before.items():
+        after = _evaluated_signature(bpy.data.objects.get(name))
+        check(after is not None and after == signature,
+              "宿主 {} 删除前后求值网格完全一致（顶点 {} / 面 {} / 摘要 {}）".format(
+                  name, signature[0], signature[1], signature[2]),
+              (signature, after))
+    cut_host_after = _evaluated_signature(bpy.data.objects.get("IneffHostCut"))
+    check(cut_host_after == cut_host_before,
+          "有影响的宿主本来就不许动，它的求值网格也没变",
+          (cut_host_before, cut_host_after))
+
+    host_check = (stray.LAST_SCAN or {}).get("host_check") or {}
+    check(host_check.get("all_identical") is True,
+          "运行时自检：受影响宿主的顶点快照删除前后全部一致",
+          host_check.get("all_identical"))
+    check(sorted(host_check.get("hosts") or {}) == ["IneffHostCavity", "IneffHostFar"],
+          "自检覆盖的就是这两台宿主", sorted(host_check.get("hosts") or {}))
+    far_check = (host_check.get("hosts") or {}).get("IneffHostFar") or {}
+    check(far_check.get("before_digest") == far_check.get("after_digest")
+          and far_check.get("before_count") == far_check.get("after_count") == 8,
+          "far 宿主：8 顶点，摘要 {} 删除前后相同".format(far_check.get("before_digest")),
+          far_check)
+    cavity_check = (host_check.get("hosts") or {}).get("IneffHostCavity") or {}
+    check(cavity_check.get("before_count") == cavity_check.get("after_count") == 16,
+          "腔体宿主：16 顶点，删除后不变", cavity_check.get("after_count"))
+
+    # ---- ⑪ 修改器状态还原 + 备份 ----
+    check(_modifier_state() == modifiers_before_cleanup,
+          "执行完清理后，show_viewport 与执行前逐个相同（try/finally 生效）")
+    for key, value in modifiers_before_cleanup.items():
+        if key[0] in ("IneffHostFar", "IneffHostCavity", "IneffHostCut",
+                      "IneffHostEnclose", "IneffHostMultiA", "IneffHostMultiB"):
+            obj = bpy.data.objects.get(key[0])
+            if obj is None:
+                continue
+            current = [bool(item.show_viewport) for item in obj.modifiers
+                       if item.name == key[1]]
+            check(current == [value],
+                  "{} 的修改器 {} 的 show_viewport 仍是 {}".format(
+                      key[0], key[1], value), current)
+    backup = (stray.LAST_SCAN or {}).get("backup") or ""
+    check(bool(backup) and os.path.isfile(backup) and os.path.getsize(backup) > 0,
+          "执行前生成了独立备份且大小 > 0",
+          (backup, os.path.getsize(backup) if backup and os.path.isfile(backup) else -1))
+    check(os.path.abspath(backup) != os.path.abspath(bpy.data.filepath),
+          "备份路径与当前文件不是同一个路径")
+
+    # ---- ⑫ 报告里的四节新小节 ----
+    report_path = (stray.LAST_SCAN or {}).get("report_path") or ""
+    check(bool(report_path) and os.path.isfile(report_path), "写了一份清理报告", report_path)
+    if report_path and os.path.isfile(report_path):
+        text = _read_text_file(report_path)
+        for title in ("无效刀具无影响证明", "逐刀具证明结果", "宿主顶点快照对比",
+                      "已删除的无效刀具"):
+            check(title in text, "报告里有 2.27.0 新增小节「{}」".format(title))
+        for field in ("far", "no_effect", "affects", "encloses"):
+            check(field in text, "报告的类别统计里列出了 {}".format(field))
+        check("逐项坐标" in text and "容差" in text,
+              "报告写清了判据（顶点数 / 逐项坐标 / 容差）")
+        check("IneffCutterCut" in text and "IneffCutterFar" in text,
+              "报告逐刀具列出了证明结果")
+        check("全部宿主删除前后顶点快照完全一致" in text,
+              "报告用一句话给出「删了宿主没变」的结论")
+        check("不应用、不改宿主网格" in text,
+              "报告说明宿主上的布尔修改器原样保留（不烘焙）")
+
+    # ---- ⑬ 合并后的面板：仍然只有 2 个按钮 ----
+    panel_block = class_source(source, "HHZ_PT_stray")
+    check(panel_block.count(".operator(") == 2,
+          "「场景维护」面板里仍然恰好 2 个按钮（无效刀具并进了第一个，没新增第三个）",
+          panel_block.count(".operator("))
+    check('"hhz.scan_stray_blocks"' in panel_block,
+          "第一个按钮还是 hhz.scan_stray_blocks")
+    check('"hhz.apply_boolean_and_delete_cutters"' in panel_block,
+          "第二个按钮还是 hhz.apply_boolean_and_delete_cutters（2.26.0 没动）")
+    check("扫描游离体块与被布尔引用的无效刀具；只清理已证明对宿主无影响的对象；"
+          "不烘焙、不改宿主网格；会先备份" in panel_block,
+          "新说明一行齐全（无中点号）")
+    check("\u00b7" not in panel_block, "面板文案里没有中点号 U+00B7")
+    operator_block = class_source(source, "HHZ_OT_scan_stray_blocks")
+    check("类别" in operator_block and "宿主顶点快照" in operator_block,
+          "预览弹窗的同一张表里画出「类别」与「宿主顶点快照」两列")
+    check("到宿主距离" in operator_block, "预览弹窗里画出「到宿主的距离」")
+    check("\u00b7" not in operator_block, "预览弹窗文案里没有中点号 U+00B7")
+    check("try:" in operator_block and "except Exception" in operator_block,
+          "预览弹窗 draw 有 try/except")
+    check("prove=False" in function_source(source, "_run_scan"),
+          "扫描默认不做证明（2.25.0 / 2.26.0 的既有路径一个修改器都不碰）")
+    check("_run_scan(context, self, prove=True)" in operator_block,
+          "「扫描并清理游离体块」这条路径显式要求做无影响证明")
+
+    # ---- ⑭ 执行前重新证明（源码级：备份 -> 重证明 -> 删除）----
+    cleanup_block = function_source(source, "perform_cleanup")
+    check("backup_current_file()" in cleanup_block, "执行前先备份")
+    check("prove_ineffective_cutters(" in cleanup_block,
+          "执行前对要删的刀具**重新证明一次**")
+    check(cleanup_block.index("backup_current_file()")
+          < cleanup_block.index("prove_ineffective_cutters("),
+          "顺序：备份在重新证明之前")
+    check(cleanup_block.index("prove_ineffective_cutters(")
+          < cleanup_block.index("bpy.data.objects.remove(obj"),
+          "顺序：重新证明在删除之前")
+    check("host_check" in cleanup_block,
+          "删除后对宿主求值网格再比一次（host_check）")
+    check("bpy.ops.object.modifier_apply" not in cleanup_block
+          and "modifier_apply" not in cleanup_block,
+          "这条流程不应用任何修改器（不烘焙、不改宿主网格）")
+    check("Make Local" not in cleanup_block
+          and "make_local" not in cleanup_block,
+          "这条流程不做任何 Make Local / 单用户化")
+    prove_block = function_source(source, "prove_pair")
+    check("finally:" in prove_block,
+          "证明过程用 try/finally 保证还原 show_viewport")
+    check("show_viewport = False" in prove_block and "show_viewport = True" in prove_block,
+          "证明就是「逐个关掉引用它的布尔修改器 -> 取快照 -> 再打开 -> 再取快照」")
+    check("restored" in prove_block, "证明里逐个断言 show_viewport 已还原")
+
+    # 收尾：删掉临时沙箱（备份与报告都在里面）
+    shutil.rmtree(group, ignore_errors=True)
+    check(not os.path.isdir(group), "无影响证明用例的临时沙箱已清理")
+
+
 def main():
     print("红红子lab 真机测试 | 模式={} | 安装包={}".format(MODE, ZIP_PATH))
 
@@ -12083,6 +12685,10 @@ def main():
         test_stray_boolean_apply, module)
     run("场景维护：报告子目录 / 轮转 / latest.txt（别人的文件一律不动）",
         test_stray_reports, module)
+    # 2.27.0：无影响证明（far / no_effect / affects / encloses / 多宿主 / 上限 / 合并候选）。
+    # 排在最后：它会自己建一门小场景、存盘、再真的执行一次合并清理。
+    run("场景维护：无效刀具无影响证明（far / no_effect / affects / encloses / 多宿主）",
+        test_stray_ineffective, module)
     run("卸载清理", test_unregister, module_name, module)
 
     print("\n================ 结果 ================")
