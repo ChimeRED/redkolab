@@ -43,6 +43,7 @@ import zipfile
 import addon_utils
 import bmesh
 import bpy
+from bpy.props import BoolProperty, FloatProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from . import compat, layout, panels, stairs, theme, ui
@@ -6765,3 +6766,249 @@ def unregister_english_ime():
             bpy.app.timers.unregister(_english_ime_timer)
     except Exception:
         pass
+
+
+def _pipe_profile(path):
+    profile = path.bevel_object if path.bevel_mode == 'OBJECT' else None
+    if profile and profile.type == 'CURVE' and profile.get("hhz_square_pipe"):
+        return profile
+    return None
+
+
+class HHZ_OT_square_pipe(bpy.types.Operator):
+    bl_idname = "hhz.square_pipe"
+    bl_label = "方形曲线管道"
+    bl_description = "沿活动曲线生成方管，替换倒角、挤出和偏移，保留可编辑路径"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    side: FloatProperty(name="外边长", subtype='DISTANCE', default=0.1, min=0.00001, precision=5)
+    wall: FloatProperty(name="壁厚", description="设为 0 使用实心截面",
+                        subtype='DISTANCE', default=0.01, min=0, precision=5)
+    caps: BoolProperty(name="封闭端面", description="空心管只封闭管壁的端面", default=True)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(context.mode == 'OBJECT' and obj and obj.select_get()
+                    and obj.type == 'CURVE' and not obj.library and not obj.data.library
+                    and not obj.get("hhz_square_pipe"))
+
+    def invoke(self, context, event):
+        path = context.active_object.data
+        profile = _pipe_profile(path)
+        if profile:
+            self.side = profile["side"]
+            self.wall = profile["wall"]
+            self.caps = path.use_fill_caps
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        self.layout.prop(self, "side")
+        self.layout.prop(self, "wall")
+        self.layout.prop(self, "caps")
+        self.layout.label(text="壁厚为 0 时使用实心截面")
+        self.layout.label(text="将替换倒角、挤出和偏移设置", icon='INFO')
+
+    def execute(self, context):
+        obj = context.active_object
+        path = obj.data
+        if self.wall * 2 >= self.side:
+            self.report({'WARNING'}, "壁厚必须小于外边长的一半")
+            return {'CANCELLED'}
+        if not any(len(s.points) + len(s.bezier_points) >= 2 for s in path.splines):
+            self.report({'WARNING'}, "路径至少需要两个控制点")
+            return {'CANCELLED'}
+        profile = _pipe_profile(path)
+        if path.users > 1:
+            obj.data = path = path.copy()
+            profile = None
+        if (not profile or profile.users > 2 or profile.data.users > 1
+                or profile.library or profile.data.library):
+            data = bpy.data.curves.new("方管截面", 'CURVE')
+            profile = bpy.data.objects.new("方管截面 - " + obj.name, data)
+            context.scene.collection.objects.link(profile)
+            profile.hide_render = True
+            profile.hide_viewport = True
+            profile["hhz_square_pipe"] = True
+        profile["side"], profile["wall"] = self.side, self.wall
+        data = profile.data
+        data.splines.clear()
+        data.dimensions = '2D'
+        half = self.side / 2
+        for inner in range(2 if self.wall else 1):
+            r = half - inner * self.wall
+            corners = [(-r, -r), (r, -r), (r, r), (-r, r)]
+            ring = data.splines.new('POLY')
+            ring.points.add(3)
+            for point, (x, y) in zip(ring.points, corners if inner else corners[::-1]):
+                point.co = (x, y, 0, 1)
+            ring.use_cyclic_u = True
+        path.dimensions = '3D'
+        path.fill_mode = 'FULL'
+        path.offset = path.extrude = 0
+        path.bevel_mode = 'OBJECT'
+        path.bevel_object = profile
+        path.use_fill_caps = self.caps
+        return {'FINISHED'}
+
+
+# 建筑方管。尺寸直接存放在修改器输入中，保存文件后无需脚本回调。
+_PIPE_INPUTS = (
+    ("截面宽度", "Float", 0.12, 0.0001, 10000, "DISTANCE"),
+    ("截面高度", "Float", 0.12, 0.0001, 10000, "DISTANCE"),
+    ("截面倒角", "Float", 0.012, 0, 5000, "DISTANCE"),
+    ("倒角分段", "Int", 3, 1, 32, None),
+    ("转弯半径", "Float", 0.4, 0, 10000, "DISTANCE"),
+    ("弯头分段", "Int", 8, 1, 64, None),
+    ("并排根数", "Int", 1, 1, 32, None),
+    ("管间净距", "Float", 0.02, 0, 10000, "DISTANCE"),
+    ("截面旋转", "Float", 0.0, -6.283185, 6.283185, "ANGLE"),
+    ("弯头变化", "Float", 0.0, 0, 1, "FACTOR"),
+    ("随机种子", "Int", 0, 0, 100000, None),
+    ("封闭端面", "Bool", True, None, None, None),
+)
+
+
+def _build_pipe_tree(tree, mesh):
+    interface = tree.interface
+    interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    for name, kind, value, lo, hi, subtype in _PIPE_INPUTS:
+        socket = interface.new_socket(name=name, in_out='INPUT', socket_type="NodeSocket" + kind)
+        if subtype:
+            socket.subtype = subtype
+        if lo is not None:
+            socket.min_value, socket.max_value = lo, hi
+        socket.default_value = value
+
+    def node(kind, x, y):
+        item = tree.nodes.new(kind)
+        item.location = (x * 220, y * 230)
+        return item
+
+    def put(item, key, source):
+        if isinstance(source, bpy.types.NodeSocket):
+            tree.links.new(source, item.inputs[key])
+        else:
+            item.inputs[key].default_value = source
+
+    def math(op, a, b, x, y):
+        item = node("ShaderNodeMath", x, y)
+        item.operation = op
+        put(item, 0, a)
+        put(item, 1, b)
+        return item.outputs[0]
+
+    def fillet(curve, radius, count, x, y):
+        item = node("GeometryNodeFilletCurve", x, y)
+        compat.pipe_poly_mode(item)
+        put(item, "Curve", curve)
+        put(item, "Radius", radius)
+        put(item, "Count", count)
+        put(item, "Limit Radius", True)
+        return item.outputs[0]
+
+    params = node("NodeGroupInput", 0, 0).outputs
+    path = params["Geometry"]
+    if mesh:
+        convert = node("GeometryNodeMeshToCurve", 1, 3)
+        put(convert, "Mesh", path)
+        path = convert.outputs[0]
+    low = math("SUBTRACT", 1, params["弯头变化"], 1, 2)
+    rand = node("FunctionNodeRandomValue", 2, 2)
+    rand.data_type = 'FLOAT'
+    put(rand, next(i for i, v in enumerate(rand.inputs) if v.enabled and v.name == "Min"), low)
+    put(rand, next(i for i, v in enumerate(rand.inputs) if v.enabled and v.name == "Max"), 1.0)
+    put(rand, "Seed", params["随机种子"])
+    factor = next(v for v in rand.outputs if v.enabled)
+    radius = math("MULTIPLY", params["转弯半径"], factor, 3, 2)
+    path = fillet(path, radius, params["弯头分段"], 4, 3)
+    tilt = node("GeometryNodeSetCurveTilt", 6, 3)
+    put(tilt, "Curve", path)
+    put(tilt, "Tilt", params["截面旋转"])
+
+    rect = node("GeometryNodeCurvePrimitiveQuadrilateral", 1, 0)
+    put(rect, "Width", params["截面宽度"])
+    put(rect, "Height", params["截面高度"])
+    shape = fillet(rect.outputs[0], params["截面倒角"], params["倒角分段"], 3, 0)
+    # 先在二维截面坐标中居中排列，再沿同一条圆弧扫掠，内外弯同心。
+    pitch = math("ADD", params["截面宽度"], params["管间净距"], 1, -2)
+    count = params["并排根数"]
+    offset = math("SUBTRACT", 1, count, 1, -3)
+    offset = math("MULTIPLY", offset, 0.5, 2, -3)
+    start = math("MULTIPLY", pitch, offset, 3, -3)
+    line = node("GeometryNodeMeshLine", 5, -1)
+    put(line, "Count", count)
+    for key, value, y in (("Offset", pitch, -2), ("Start Location", start, -3)):
+        vec = node("ShaderNodeCombineXYZ", 4, y)
+        put(vec, "X", value)
+        put(line, key, vec.outputs[0])
+    instances = node("GeometryNodeInstanceOnPoints", 6, 0)
+    put(instances, "Points", line.outputs[0])
+    put(instances, "Instance", shape)
+    profiles = node("GeometryNodeRealizeInstances", 7, 0)
+    put(profiles, "Geometry", instances.outputs[0])
+    sweep = node("GeometryNodeCurveToMesh", 8, 2)
+    put(sweep, "Curve", tilt.outputs[0])
+    put(sweep, "Profile Curve", profiles.outputs[0])
+    put(sweep, "Fill Caps", params["封闭端面"])
+    put(node("NodeGroupOutput", 9, 2), "Geometry", sweep.outputs[0])
+    tree["hhz_arch_pipe"] = "MESH" if mesh else "CURVE"
+
+
+class HHZ_OT_arch_pipe(bpy.types.Operator):
+    bl_idname = "hhz.arch_pipe"
+    bl_label = "一键生成建筑方管"
+    bl_description = "沿整个点线路径生成可调方管。曲线将停用原倒角与挤出，可撤销"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return bool(obj and obj.type in {'MESH', 'CURVE'} and not obj.library
+                    and context.mode in {'OBJECT', 'EDIT_MESH', 'EDIT_CURVE'}
+                    and not obj.get("hhz_square_pipe"))
+
+    def execute(self, context):
+        obj = context.active_object
+        if ui.arch_pipe_modifier(obj):
+            return {'FINISHED'}
+        if obj.type == 'MESH':
+            if obj.mode == 'EDIT':
+                import bmesh
+                bm = bmesh.from_edit_mesh(obj.data)
+                faces, edges = len(bm.faces), len(bm.edges)
+            else:
+                faces, edges = len(obj.data.polygons), len(obj.data.edges)
+            if faces or not edges:
+                self.report({'WARNING'}, "请使用只有点和边的独立路径，至少挤出一条边")
+                return {'CANCELLED'}
+        elif obj.data.users > 1 and obj.mode == 'EDIT':
+            self.report({'WARNING'}, "共享曲线请在物体模式生成")
+            return {'CANCELLED'}
+        tree = next((t for t in bpy.data.node_groups if t.bl_idname == 'GeometryNodeTree'
+                     and t.get("hhz_arch_pipe") == obj.type and not t.library), None)
+        mod = None
+        created = tree is None
+        try:
+            if created:
+                tree = bpy.data.node_groups.new("红红子 建筑方管 " + obj.type, 'GeometryNodeTree')
+                _build_pipe_tree(tree, obj.type == 'MESH')
+            mod = obj.modifiers.new("建筑方管", 'NODES')
+            mod.node_group = tree
+            mod.show_in_editmode = True
+            if obj.type == 'CURVE':
+                if obj.data.users > 1 or obj.data.library:
+                    obj.data = obj.data.copy()
+                path = obj.data
+                path.dimensions = '3D'
+                path.bevel_mode = 'ROUND'
+                path.bevel_depth = path.extrude = path.offset = 0.0
+        except Exception as exc:
+            if mod:
+                obj.modifiers.remove(mod)
+            if created and tree and not tree.users:
+                bpy.data.node_groups.remove(tree)
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}

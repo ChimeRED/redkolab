@@ -334,3 +334,18 @@ def tag_redraw(context=None):
                 area.tag_redraw()
             except Exception:
                 pass
+
+
+
+def pipe_poly_mode(node):
+    if "Mode" in node.inputs:
+        node.inputs["Mode"].default_value = 'Poly'
+    else:
+        node.mode = 'POLY'
+
+
+def pipe_input(mod, identifier):
+    props = getattr(mod, "properties", None)
+    if props and hasattr(props, "inputs"):
+        return getattr(props.inputs, identifier), "value"
+    return mod, '["' + identifier + '"]'

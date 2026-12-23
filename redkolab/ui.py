@@ -463,6 +463,41 @@ class HHZ_MT_pie(bpy.types.Menu):
 # ------------------------------------------------------------------- N 面板
 
 
+def arch_pipe_modifier(obj):
+    return next((m for m in getattr(obj, "modifiers", ()) if m.type == 'NODES'
+                 and m.node_group and m.node_group.get("hhz_arch_pipe")), None)
+
+
+def draw_arch_pipe(layout, context):
+    obj = getattr(context, "active_object", None)
+    mod = arch_pipe_modifier(obj)
+    box = layout.box()
+    if not mod:
+        if obj and obj.type == 'MESH' and context.mode == 'OBJECT' and obj.data.polygons:
+            box.label(text="方管需要独立的点线路径", icon='CURVE_DATA')
+            return
+        box.operator("hhz.arch_pipe", icon='CURVE_DATA')
+        if obj and obj.type == 'CURVE' and context.mode == 'OBJECT':
+            box.operator("hhz.square_pipe", text="空心方管（曲线）", icon='CURVE_BEZCURVE')
+        return
+    box.label(text="建筑方管", icon='CURVE_DATA')
+    items = {item.name: item for item in mod.node_group.interface.items_tree
+             if item.item_type == 'SOCKET' and item.in_out == 'INPUT'}
+
+    def fields(names):
+        col = box.column(align=True)
+        for name in names:
+            item = items.get(name)
+            if item:
+                col.prop(*compat.pipe_input(mod, item.identifier), text=name)
+
+    fields(("截面宽度", "截面高度", "截面倒角", "转弯半径"))
+    box.separator()
+    fields(("并排根数", "管间净距"))
+    if pages.fold(box, context, "hhz_pipe_more"):
+        fields(("倒角分段", "弯头分段", "截面旋转", "弯头变化", "随机种子", "封闭端面"))
+
+
 class HHZ_PT_main(bpy.types.Panel):
     bl_idname = "HHZ_PT_main"
     bl_label = compat.ADDON_NAME
@@ -477,71 +512,53 @@ class HHZ_PT_main(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
 
-        column = layout.column(align=True)
-        column.operator("hhz.remove_all_materials", icon='MATERIAL')
-        column.operator("hhz.apply_all_modifiers", icon='MODIFIER')
-        column.operator("hhz.remove_all_modifiers", icon='TRASH')
-
-        column.separator()
-        column.operator("hhz.stairs", icon='MOD_ARRAY')
-        layout.label(text="一键楼梯：鼠标换方向 滚轮改节数", icon='INFO')
-
-        # 翻面 / 检测反面 / 查看面朝向放在同一个 column 里、按钮相邻（没有新增面板）。
-        # 2.22.1：灰度滤镜曾从饼菜单右上（槽位 5）挪到这里；**2.23.2 起它又回到
-        # 饼菜单槽位 5**（全插件只有那一处按钮），所以这里不再画它 —— 同一段护栏、
-        # 同一个 column，**不新增面板**。
-        column.separator()
         try:
-            column.operator("hhz.flip_normals", icon='NORMALS_FACE')
-            column.operator("hhz.detect_flipped", icon='INFO')
-            column.operator("hhz.toggle_face_orientation", icon='OVERLAY')
-        except Exception as error:  # draw 绝不能让异常冒给 Blender
-            column.label(text="建模按钮画不出来：{}".format(error), icon='ERROR')
-        layout.label(text="检测：闭合网格看体积 非闭合只报疑似", icon='INFO')
-        layout.label(text="查看面朝向：朝外蓝 朝内红（再点一次收起）", icon='INFO')
+            draw_arch_pipe(layout, context)
+        except Exception as error:
+            layout.label(text=str(error), icon='ERROR')
+        if context.mode != 'OBJECT':
+            return
+        # 2.23.2 起灰度滤镜保留在饼菜单右上，不在此处重复。
+        layout.operator("hhz.stairs", icon='MOD_ARRAY')
+        box = layout.box()
+        box.label(text="法线", icon='NORMALS_FACE')
+        column = box.column(align=True)
+        try:
+            row = column.row(align=True)
+            row.operator("hhz.flip_normals", text="翻面", icon='NORMALS_FACE')
+            row.operator("hhz.detect_flipped", text="检测反面", icon='VIEWZOOM')
+            column.operator("hhz.toggle_face_orientation", text="显示面朝向", icon='OVERLAY',
+                            depress=bool(getattr(getattr(context.space_data, "overlay", None),
+                                                 "show_face_orientation", False)))
+        except Exception as error:
+            column.label(text=str(error), icon='ERROR')
 
-        # 刀具组：仍在同一个 column 里紧挨着翻面那一组（没有新增面板）。
-        # 两个按钮是**同一个算符**的两种**显式**目标模式 —— 选中的物体 / 当前高亮的集合
-        # （「组」= 集合，含子集合）。
-        # 2.23.2：「一键隐藏刀具」退出饼菜单（槽位 5 换回灰度滤镜），只剩 N 面板 ▸ 建模页
-        # 这两个显式模式按钮；算符默认值仍是 'PREF'，不带参数调用的路径照旧可用。
-        # 2.23.0：旁边加一个「恢复刀具为正常物体」按钮 —— 同一个 column、不新增面板。
-        # 它**不传 target_mode**（走 PREF）：恢复的候选除了选中物体，还会自动带上
-        # 当前视图层里隐藏的物体，所以刚被藏起来的那批刀具也能一把恢复。
-        column.separator()
+        box = layout.box()
+        box.label(text="布尔刀具", icon='MOD_BOOLEAN')
+        column = box.column(align=True)
         try:
             selected_cutters = column.operator(
-                "hhz.hide_cutters", text="一键隐藏刀具（选中物体）", icon='HIDE_ON')
+                "hhz.hide_cutters", text="隐藏选中物体的刀具", icon='HIDE_ON')
             selected_cutters.target_mode = 'SELECTED'
             collection_cutters = column.operator(
-                "hhz.hide_cutters", text="一键隐藏刀具（当前集合）", icon='HIDE_ON')
+                "hhz.hide_cutters", text="隐藏当前集合的刀具", icon='HIDE_ON')
             collection_cutters.target_mode = 'COLLECTION'
-            column.operator(
-                "hhz.show_cutters", text="恢复刀具为正常物体", icon='MESH_CUBE')
-        except Exception as error:  # draw 绝不能让异常冒给 Blender
-            column.label(text="隐藏 / 恢复刀具按钮画不出来：{}".format(error), icon='ERROR')
-        layout.label(text="刀具只隐藏不删，恢复用 Alt+H，或用上面那个恢复按钮", icon='INFO')
+            column.operator("hhz.show_cutters", text="恢复为普通物体", icon='HIDE_OFF')
+        except Exception as error:
+            column.label(text=str(error), icon='ERROR')
 
-        layout.separator()
-        if context.mode != 'OBJECT':
-            layout.label(text="请先切回物体模式", icon='ERROR')
-            return
-
-        targets = compat.get_target_objects(context)
-        if not targets:
-            layout.label(text="没有选中物体", icon='INFO')
-            return
-
-        slot_count = 0
-        modifier_count = 0
-        for obj in targets:
-            slot_count += len(getattr(obj, "material_slots", ()) or ())
-            modifier_count += len(getattr(obj, "modifiers", ()) or ())
-        layout.label(
-            text="选中 {} 个物体 材质槽 {} 修改器 {}".format(
-                len(targets), slot_count, modifier_count),
-            icon='INFO',
-        )
+        box = layout.box()
+        if pages.fold(box, context, "hhz_batch_open"):
+            targets = compat.get_target_objects(context)
+            count = sum(len(getattr(o, "modifiers", ())) for o in targets)
+            slots = sum(len(getattr(o, "material_slots", ())) for o in targets)
+            box.label(text=f"选中 {len(targets)}  材质槽 {slots}  修改器 {count}")
+            column = box.column(align=True)
+            column.enabled = bool(targets)
+            column.operator("hhz.apply_all_modifiers", icon='CHECKMARK')
+            column.separator()
+            column.operator("hhz.remove_all_modifiers", icon='TRASH')
+            column.operator("hhz.remove_all_materials", icon='TRASH')
 
 
 class HHZ_PT_hotkey(bpy.types.Panel):
@@ -575,8 +592,7 @@ class HHZ_PT_hotkey(bpy.types.Panel):
 
         call = layout.operator("wm.call_menu_pie", text="呼出饼菜单", icon='COLLAPSEMENU')
         call.name = PIE_IDNAME
-
-        layout.label(text="饼菜单共 8 个功能，按方位排列（顺序与内容见 README）", icon='INFO')
+        layout.label(text="8 个功能，位置见 README", icon='INFO')
 
 
 class HHZ_PT_settings(bpy.types.Panel):
@@ -598,16 +614,18 @@ class HHZ_PT_settings(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
 
-        layout.operator("hhz.open_preferences", icon='SETTINGS')
+        layout.operator("hhz.open_preferences", text="插件偏好设置", icon='SETTINGS')
+        layout.label(text="Blender " + compat.VERSION_STRING, icon='BLENDER')
 
         layout.separator()
         layout.operator("hhz.fix_missing_files", icon='FILE_REFRESH')
-        layout.label(text="清理指向已删除文件的图像引用，并在必要时关闭自动打包")
+        layout.label(text="清理失效引用，必要时关闭自动打包")
 
         # ---- ZML_LAB 一键更新（2.19.0，需求：加在这一段里，不新增面板）----
         preferences = compat.get_preferences(context)
         box = layout.box()
-        box.label(text="ZML_LAB 一键更新")
+        if not pages.fold(box, context, "hhz_zml_open"):
+            return
         if preferences is None:
             box.label(text="读不到插件偏好设置", icon='ERROR')
         else:
@@ -617,8 +635,9 @@ class HHZ_PT_settings(bpy.types.Panel):
             box.prop(preferences, "zml_source_dir", text="源目录")
             box.prop(preferences, "zml_library_dir", text="库目录")
             box.prop(preferences, "zml_candidate", text="压缩包")
-            box.label(text="扫描源目录里的 ZML_LAB 压缩包；更新会移动该压缩包"
-                           "并替换已安装版本，插件设置与快捷键不受影响", icon='INFO')
+            box.label(text="扫描源目录里的 ZML_LAB 压缩包")
+            box.label(text="移动压缩包并替换旧版", icon='INFO')
+            box.label(text="保留设置与快捷键")
             operation = box.operator("hhz.zml_lab_update", text="一键更新ZML_LAB",
                                      icon='FILE_REFRESH')
             operation.source_dir = preferences.zml_source_dir
@@ -631,19 +650,13 @@ class HHZ_PT_settings(bpy.types.Panel):
                 traceback.print_exc()
                 operation.candidate = ""
 
-        column = layout.column(align=True)
-        column.label(text="{} {}".format(compat.ADDON_NAME, compat.ADDON_NAME_EN))
-        column.label(text="支持 Blender {}+ 当前 {}".format(
-            ".".join(str(part) for part in compat.MIN_BLENDER_VERSION),
-            compat.VERSION_STRING,
-        ))
-
 
 class HHZ_PT_order(bpy.types.Panel):
     """面板顺序：拖动调整本插件各面板与侧栏标签页的顺序（固定排在最后）。"""
 
     bl_idname = "HHZ_PT_order"
     bl_label = "面板顺序"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = compat.ADDON_NAME
@@ -679,8 +692,7 @@ class HHZ_PT_order(bpy.types.Panel):
         box.label(text="侧栏标签页")
         for name in panels.tab_names():
             box.label(text="  {}".format(name))
-        box.label(text="标签页顺序 Blender 不开放给插件", icon='ERROR')
-        box.label(text="（详见 README 的说明）")
+        box.label(text="侧栏标签顺序由 Blender 管理", icon='INFO')
 
 
 class HHZ_PT_theme(bpy.types.Panel):
@@ -725,7 +737,7 @@ class HHZ_PT_theme(bpy.types.Panel):
         #   * 段间用 `col.separator()`、不层层嵌套 box（:257, :277, :297）
         # 按钮位置保持原样：三套内置预设仍在最前（顺序不变），「自定义预设」跟在后面。
         box = layout.box()
-        box.label(text="配色预设（按钮 / 状态 / 当前帧）")
+        box.label(text="配色预设")
         grid = box.grid_flow(row_major=True, columns=2, align=True)
         grid.scale_y = 1.2
         for name in theme.preset_names():
@@ -746,13 +758,17 @@ class HHZ_PT_theme(bpy.types.Panel):
                      text="饱和度", slider=True)
         sliders.prop(preferences, "preset_adjust_value", index=slot, text="明度", slider=True)
         sliders.prop(preferences, "preset_adjust_selection", index=slot,
-                     text="选中线 / 面 饱和度", slider=True)
+                     text="选中饱和度", slider=True)
         box.operator("hhz.theme_reapply_preset", icon='FILE_REFRESH')
         save_custom = box.operator("hhz.theme_custom_save",
                                    text="保存当前为自定义预设", icon='ADD')
         save_custom.preset_mode = True
-        box.label(text="只调强调色（选中态 / 高亮 / 视口选中几何），背景文字边框不动；每个预设各存一份", icon='INFO')
-        box.label(text="默认 0 度 / 100% / 100% 就是预设原样；反复调不会越调越灰", icon='INFO')
+        width = getattr(getattr(context, "region", None), "width", 0)
+        box.label(text="只调强调色，每个预设各存一份", icon='INFO')
+        if width >= 490:
+            box.label(text="默认 0 度 / 100% / 100% 就是预设原样；反复调不会越调越灰", icon='INFO')
+        else:
+            box.label(text="预设原值  0° / 100% / 100%", icon='INFO')
 
         # ---- 常驻 2：恢复（一个范围下拉 + 一个按钮 + 一条状态）----
         # 三个恢复范围的语义各不相同，但都由同一个算符的 scope 属性承担，
@@ -805,7 +821,7 @@ class HHZ_PT_theme(bpy.types.Panel):
         if not shown_parts:
             parts.label(text="这个版本上没有可分开设置的项", icon='INFO')
         parts.separator()
-        row = parts.row(align=True)
+        row = parts.row(align=True) if width >= 330 else parts.column(align=True)
         row.operator("hhz.theme_part_load", text="从当前主题读回", icon='FILE_REFRESH')
         row.operator("hhz.theme_auto_contrast", text="自动配文字色", icon='COLOR')
         # 对比度清单只在真的有问题时才占位置（没问题就不加一行"一切正常"）
@@ -850,7 +866,7 @@ class HHZ_PT_theme(bpy.types.Panel):
             row = box.row(align=True)
             row.prop(preferences, "palette_color", text="")
             row.prop(preferences, "custom_hex", text="")
-            box.label(text="调色盘选色 或 填 #RRGGBB，再点下面的「应用颜色」", icon='INFO')
+            box.label(text="选择颜色或输入 #RRGGBB", icon='INFO')
             box.operator("hhz.theme_apply_color", text="应用颜色", icon='CHECKMARK')
 
             # 2) 全局按钮配色：一次改掉所有按钮（含预选中项）
@@ -872,7 +888,7 @@ class HHZ_PT_theme(bpy.types.Panel):
             primary.scale_y = 1.5
             primary.operator("hhz.theme_apply_global", text="应用到全部按钮（含预选中项）",
                              icon='CHECKMARK')
-            box.label(text="会写 {} 个控件家族，外加大纲、文件浏览器、属性、信息、控制台、编辑器图标的选中高亮".format(
+            box.label(text="影响 {} 类控件及编辑器高亮".format(
                 len(theme.WIDGET_FAMILIES)), icon='INFO')
 
             # 3) 自定义配色
@@ -956,10 +972,10 @@ class HHZ_PT_layout(bpy.types.Panel):
             region.label(text="先把界面排好，起个名字点 + 保存", icon='INFO')
 
         box = region.box()
-        box.label(text="新文件也用这套界面？")
+        box.label(text="新文件的启动布局")
         box.operator("hhz.layout_save_startup", icon='FILE_TICK')
-        box.label(text="会覆盖 Blender 启动文件（点之前会弹确认）", icon='ERROR')
-        region.label(text="「使用」只改当前文件；启动布局管的是新建文件", icon='INFO')
+        box.label(text="确认后覆盖启动文件", icon='ERROR')
+        region.label(text="使用布局仅影响当前文件", icon='INFO')
 
         # ---- 2.24.0：跨版本迁移 + 恢复出厂启动布局 ----
         # 整个区块一个 column、一个 try/except：任何一项在某个版本上不可用，
@@ -968,7 +984,8 @@ class HHZ_PT_layout(bpy.types.Panel):
         # 两个按钮都画（同一个包通吃 4.0 ~ 5.x，版本判断只决定推荐顺序）。
         box = region.box()
         try:
-            box.label(text="跨版本迁移（4.0 与 5.2 之间）")
+            if not pages.fold(box, context, "hhz_migration_open"):
+                return
             column = box.column(align=True)
             if bpy.app.version[0] >= 5:
                 column.operator("hhz.migrate_import", icon='IMPORT')
@@ -977,11 +994,11 @@ class HHZ_PT_layout(bpy.types.Panel):
                 column.operator("hhz.migrate_export", icon='EXPORT')
                 column.operator("hhz.migrate_import", icon='IMPORT')
             column.label(text="4.0 里导出 JSON，到 5.2 里导入后重启", icon='INFO')
-            column.label(text="偏好设置文件不能跨版本直拷，按项语义重建", icon='INFO')
+            column.label(text="请勿跨版本复制偏好文件", icon='INFO')
             column.separator()
             column.operator("hhz.reset_startup_layout", icon='LOOP_BACK')
-            column.label(text="先备份 startup.blend，再重建为 Blender 出厂布局", icon='ERROR')
-            column.label(text="不动偏好设置文件；重建后建议重启 Blender", icon='INFO')
+            column.label(text="备份启动文件后恢复出厂布局", icon='ERROR')
+            column.label(text="保留偏好设置，完成后请重启", icon='INFO')
         except Exception:
             region.label(text="跨版本迁移区块绘制失败（其余功能不受影响）", icon='ERROR')
 

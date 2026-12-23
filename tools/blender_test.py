@@ -7752,6 +7752,131 @@ def test_pages(module):
     setattr(manager, pages.PROP_NAME, pages.PAGE_MODELING)
 
 
+def test_arch_pipe(module):
+    section("建筑方管")
+    mesh = bpy.data.meshes.new("pipe_wire")
+    mesh.from_pydata([(0, 0, 0), (0, 2, 0), (2, 2, 0)], [(0, 1), (1, 2)], [])
+    obj = bpy.data.objects.new("pipe_wire", mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    tree = None
+    try:
+        bpy.ops.object.mode_set(mode='EDIT')
+        check(bpy.ops.hhz.arch_pipe() == {'FINISHED'}, "编辑模式生成管道")
+        check(obj.mode == 'EDIT', "保留编辑状态")
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.hhz.arch_pipe()
+        check(len(obj.modifiers) == 1, "不重复添加管道")
+        mod = obj.modifiers[0]
+        tree = mod.node_group
+        controls = {}
+
+        class Panel:
+            def column(self, **kwargs):
+                return self
+
+            def box(self):
+                return self
+
+            def label(self, **kwargs):
+                pass
+
+            def separator(self):
+                pass
+
+            def prop(self, owner, key, text, **kwargs):
+                if key != "hhz_pipe_more":
+                    controls[text] = (owner, key)
+
+        wm = bpy.context.window_manager
+        wm.hhz_pipe_more = False
+        module.ui.draw_arch_pipe(Panel(), bpy.context)
+        check(len(controls) == 6, "默认只显示六个常用参数")
+        wm.hhz_pipe_more = True
+        module.ui.draw_arch_pipe(Panel(), bpy.context)
+        wm.hhz_pipe_more = False
+        check(len(controls) == 12, "面板提供全部方管参数", list(controls))
+
+        def update(name, value):
+            owner, key = controls[name]
+            if key.startswith('['):
+                owner[key[2:-2]] = value
+            else:
+                setattr(owner, key, value)
+            obj.update_tag()
+
+        def geometry():
+            data = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+            return [v.co.copy() for v in data.vertices]
+
+        original = geometry()
+        check(len(original) > 32 and len(mesh.vertices) == 3, "圆角路径保留源网格")
+        update("并排根数", 3)
+        check(len(geometry()) == len(original) * 3, "一条路线生成三根方管")
+        update("截面高度", 0.2)
+        update("截面宽度", 0.16)
+        update("管间净距", 0.04)
+        points = geometry()
+        ends = [p for p in points if abs(p.y) < 1e-5]
+        check(abs(max(p.x for p in ends) - 0.28) < 1e-5
+              and abs(max(p.z for p in ends) - 0.1) < 1e-5, "并排宽高和净距正确")
+        update("弯头变化", 0.2)
+        varied = geometry()
+        check(varied != points and geometry() == varied, "随机弯头可重现")
+        update("截面倒角", 0.0)
+        check(len(geometry()) < len(points), "截面倒角归零恢复直角")
+    finally:
+        if obj.mode == 'EDIT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+        if tree and not tree.users:
+            bpy.data.node_groups.remove(tree)
+
+
+def test_square_pipe(module):
+    section("方形曲线管道")
+    data = bpy.data.curves.new("pipe_test", 'CURVE')
+    obj = bpy.data.objects.new("pipe_test", data)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    line = data.splines.new('POLY')
+    line.points.add(1)
+    line.points[0].co = (0, 0, 0, 1)
+    line.points[1].co = (0, 0, 4, 1)
+    try:
+        op = bpy.ops.hhz.square_pipe
+        check(op(side=2, wall=1) == {'CANCELLED'}, "拒绝过厚管壁")
+        check(op(side=2, wall=0.25) == {'FINISHED'}, "创建方管")
+        profile = data.bevel_object
+        check(len(profile.data.splines) == 2, "内外双环")
+        import bmesh
+        bm = bmesh.new()
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        bm.from_mesh(evaluated.to_mesh())
+        evaluated.to_mesh_clear()
+        # 原生曲线封口与侧壁使用独立顶点，先检查带符号体积，再在测试副本焊接。
+        check(abs(bm.calc_volume(signed=True) - 7) < 0.001, "法线朝外")
+        bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=0.00001)
+        check(len(bm.verts) == 16 and all(e.is_manifold and e.is_contiguous for e in bm.edges),
+              "方管端面闭合")
+        check(abs(bm.calc_volume() - 7) < 0.001, "管腔贯通且壁厚正确", bm.calc_volume())
+        bm.free()
+        op(side=1, wall=0, caps=False)
+        check(data.bevel_object == profile and len(profile.data.splines) == 1
+              and not data.use_fill_caps, "复用截面切换实心并取消封口")
+    finally:
+        profile = data.bevel_object
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.curves.remove(data)
+        if profile:
+            shape = profile.data
+            bpy.data.objects.remove(profile, do_unlink=True)
+            bpy.data.curves.remove(shape)
+
+
 def test_stairs(module):
     section("功能：一键楼梯（相对偏移阵列）")
     stairs = module.stairs
@@ -9866,6 +9991,7 @@ PACKAGE_SOURCE_FILES = (
 
 #: 自己实现 invoke 的算符（契约表：新增 / 删除算符时这里要同步）
 EXPECTED_INVOKE_OWNERS = (
+    "HHZ_OT_square_pipe",
     "HHZ_OT_capture_hotkey", "HHZ_OT_font_pick", "HHZ_OT_layout_save_startup",
     "HHZ_OT_migrate_import", "HHZ_OT_reset_startup_layout",
     "HHZ_OT_stairs", "HHZ_OT_zml_lab_update",
@@ -10207,6 +10333,13 @@ def test_operator_return_values(module):
     check(isinstance(result, set) and result == {'RUNNING_MODAL'},
           "HHZ_OT_layout_save_startup.invoke 返回集合",
           (type(result).__name__, result))
+
+    from types import SimpleNamespace
+    dialog = SimpleNamespace(invoke_props_dialog=lambda op: {'RUNNING_MODAL'})
+    curve = SimpleNamespace(bevel_mode='ROUND')
+    ctx = SimpleNamespace(active_object=SimpleNamespace(data=curve), window_manager=dialog)
+    result = ops.HHZ_OT_square_pipe.invoke(operator_stub(ops.HHZ_OT_square_pipe), ctx, None)
+    check(result == {'RUNNING_MODAL'}, "方管打开参数弹窗")
 
     # 覆盖完整性：自有 invoke 的算符要么被假上下文覆盖，要么只是抽象基类
     covered = set(EXPECTED_INVOKE_OWNERS) - {"_DragReorderBase"}
@@ -12463,6 +12596,8 @@ def main():
         test_show_cutters_ray_visibility, module)
     run("检查并修复缺失文件", test_fix_missing_files, module)
     run("保存到偏好设置", test_save_preferences, module)
+    run("建筑方管", test_arch_pipe, module)
+    run("方形曲线管道", test_square_pipe, module)
     run("一键楼梯（相对偏移阵列）", test_stairs, module)
     run("主题颜色（N 面板）", test_theme, module)
     run("颜色项下拉标签（缩短）", test_target_item_labels, module)

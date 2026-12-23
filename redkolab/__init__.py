@@ -75,7 +75,7 @@
 bl_info = {
     "name": "红红子lab (REDKO_LAB)",
     "author": "Red04",
-    "version": (2, 28, 0),
+    "version": (2, 30, 0),
     "blender": (4, 0, 0),
     "location": "3D 视图 ▸ 侧栏(N) ▸ 红红子lab（建模 / 工具 / 主题 三页）；饼菜单默认快捷键 Ctrl+E",
     "description": "一键删材质、应用/删除修改器、一键楼梯、一键翻面、反面检测、查看面朝向、隐藏刀具、刀具恢复正常物体；主题控件配色与字体、页面布局、面板顺序；4.0 与 5.2 之间跨版本迁移（导出 JSON / 逐项重建）+ 恢复出厂启动布局（REDKO_LAB）",
@@ -103,6 +103,8 @@ _classes = (
     ops.HHZ_OT_grayscale_filter,
     ops.HHZ_OT_stairs,
     ops.HHZ_OT_open_preferences,
+    ops.HHZ_OT_arch_pipe,
+    ops.HHZ_OT_square_pipe,
     ops.HHZ_OT_capture_hotkey,
     ops.HHZ_OT_reset_hotkey,
     ops.HHZ_OT_fix_missing_files,

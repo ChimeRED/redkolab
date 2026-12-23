@@ -2648,16 +2648,14 @@ class HHZ_PT_stray(bpy.types.Panel):
             layout = self.layout
             buttons = layout.column(align=True)
             buttons.operator("hhz.clean_useless_cutters", icon='TRASH')
-            buttons.label(text="扫描并直接删除无用刀具：无引用的游离体块 + 已证明对每个宿主无影响的飞离刀具")
-            buttons.label(text="不烘焙、不改宿主网格、不写备份；删错了按 Ctrl+Z 回退")
+            buttons.label(text="直接删除，不写备份", icon='ERROR')
+            buttons.label(text="Ctrl+Z 可撤销", icon='LOOP_BACK')
             result = LAST_SCAN
             if not result:
-                layout.label(text="点一下就是扫描加删除，没有确认弹窗", icon='INFO')
                 return
             counters = panel_counters(result)
-            layout.label(text="上次运行：对象 {}  无用刀具 {}（A 类 {} / B 类 {}）".format(
-                counters["total"], counters["useless"], counters["free"],
-                counters["bprime"]), icon='INFO')
+            layout.label(text="扫描 {} 个对象，发现 {} 个刀具".format(
+                counters["total"], counters["useless"]), icon='INFO')
             layout.label(text="被挡下 {}  布尔保护 {}  无法归属 {}".format(
                 counters["blocked"], counters["protected"], counters["unknown"]),
                 icon='INFO')

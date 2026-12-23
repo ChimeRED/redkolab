@@ -21,7 +21,7 @@ PAGE_THEME = "THEME"
 
 #: (标识, 名字, 说明, 图标, 顺序)
 PAGE_ITEMS = (
-    (PAGE_MODELING, "建模", "一键删材质 / 应用与删除修改器 / 一键楼梯", "MODIFIER", 0),
+    (PAGE_MODELING, "建模", "方管、楼梯、法线、刀具与批量操作", "MODIFIER", 0),
     (PAGE_TOOLS, "工具", "饼菜单、快捷键、面板顺序与页面布局", "TOOL_SETTINGS", 1),
     (PAGE_THEME, "主题", "配色预设与界面配色", "COLOR", 2),
 )
@@ -30,6 +30,22 @@ PAGE_LABELS = {page: label for page, label, _tip, _icon, _order in PAGE_ITEMS}
 
 #: WindowManager 上的属性名
 PROP_NAME = "hhz_page"
+
+
+FOLDS = {
+    "hhz_pipe_more": ("分段、旋转与随机变化", False),
+    "hhz_batch_open": ("材质与修改器", False),
+    "hhz_zml_open": ("ZML_LAB 更新", False),
+    "hhz_migration_open": ("迁移与恢复出厂布局", False),
+}
+
+
+def fold(layout, context, name):
+    manager = context.window_manager
+    opened = getattr(manager, name)
+    layout.prop(manager, name, text=FOLDS[name][0], emboss=False,
+                icon='TRIA_DOWN' if opened else 'TRIA_RIGHT')
+    return opened
 
 
 def register_properties():
@@ -46,7 +62,15 @@ def register_properties():
     )
 
 
+    for key, (title, opened) in FOLDS.items():
+        setattr(bpy.types.WindowManager, key, bpy.props.BoolProperty(
+            name=title, default=opened, options={'SKIP_SAVE'}))
+
+
 def unregister_properties():
+    for key in reversed(FOLDS):
+        if hasattr(bpy.types.WindowManager, key):
+            delattr(bpy.types.WindowManager, key)
     if hasattr(bpy.types.WindowManager, PROP_NAME):
         try:
             delattr(bpy.types.WindowManager, PROP_NAME)
